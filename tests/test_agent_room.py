@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
 from src import agent_runner
 from src.agent_runner import TurnManager, build_child_env
 from src.events import EventStore, resolve_data_dir
+from src.providers import AgentRegistry
 from src.rooms import RoomManager, write_session_context
 from src.server import APP_MIME_TYPE, APP_RESOURCE_URI, McpServer
 
@@ -669,7 +670,7 @@ class MultiRoomIsolationTests(unittest.TestCase):
             env=env,
             check=True,
         )
-        self.assertEqual(json.loads(p_pre.stdout), {})
+        self.assertEqual(p_pre.stdout.strip(), "")
         # Overwrite last_conversation_id with conv-b right before MCP executes — PreToolUse MUST still win!
         write_session_context(self.data_dir, conversation_id="conv-b", workspace_paths=[str(self.ws_b)])
 
@@ -1290,9 +1291,16 @@ class FrontendPanelTests(unittest.TestCase):
         self.assertNotIn("msg-tag", html)
         self.assertNotIn("scopeToggleBtn", html)
         self.assertNotIn("viewAllRoomsBtn", html)
-        # Official Antigravity + OpenAI Codex SVG paths embedded + Sidecar per-conversation controls
+        # Official color icons (Antigravity multi-glow, Codex blue-indigo, Claude Code Clawd, OpenCode two-tone) + Sidecar controls
         self.assertIn("M19.94 20.59c1.09.82", html)
+        self.assertIn("agBaseBlue", html)
+        self.assertIn("agGlowRed", html)
         self.assertIn("M8.086.457a6.105 6.105", html)
+        self.assertIn("codexBrandGrad", html)
+        self.assertIn("M20.998 10.949H24v3.102", html)
+        self.assertIn("#D97757", html)
+        self.assertIn("M16 6H8v12h8V6zm4 16H4V2h16v20z", html)
+        self.assertIn("emptyIcons", html)
         self.assertIn("window.sidecar.conversationId", html)
         self.assertIn("newRoomBtn", html)
 
@@ -1422,11 +1430,696 @@ assert.strictEqual(fileHref.uri, 'file:///home/jewel/github/antigravity-agent-ro
 assert.strictEqual(classifyHref('javascript:alert(1)').kind, 'blocked');
 assert.strictEqual(classifyHref('https://example.com').kind, 'web');
 
+// 5. Multi-agent live bar summary & icon resolution
+const singleLive = formatLiveBarSummary([{ agent: 'claude', agent_display_name: 'Claude', elapsed_seconds: 18.2, last_activity: '运行中 · Bash' }], null);
+assert.strictEqual(singleLive.label, 'Claude 运行中 (18s)');
+assert.strictEqual(singleLive.detail, '运行中 · Bash');
+const multiLive = formatLiveBarSummary([
+  { agent: 'codex', agent_display_name: 'Codex', elapsed_seconds: 12, last_activity: 'cmd 1' },
+  { agent: 'claude', agent_display_name: 'Claude', elapsed_seconds: 25, last_activity: 'cmd 2' },
+], null);
+assert.strictEqual(multiLive.label, 'Codex、Claude 运行中 (25s)');
+assert.strictEqual(multiLive.detail, 'cmd 2');
+assert.strictEqual(resolveAgentIconId('UnknownBot', null), 'default');
+assert.strictEqual(resolveAgentIconId('Antigravity', null), 'antigravity');
+
 console.log('JS_PANEL_TESTS_OK');
 """
         )
         proc = subprocess.run([node_bin, "-e", harness], text=True, capture_output=True, check=True)
         self.assertIn("JS_PANEL_TESTS_OK", proc.stdout)
+
+    def test_magpie_style_provider_icon_coverage_guard(self) -> None:
+        """Every registered AgentMeta.icon_id and alias MUST have a valid SVG entry in ui/panel.html."""
+        html = (ROOT / "ui" / "panel.html").read_text(encoding="utf-8")
+        m = re.search(r"<script>(.*)</script>", html, re.DOTALL)
+        self.assertIsNotNone(m)
+        script_src = m.group(1)
+
+        registry = AgentRegistry()
+        metas = [meta.to_dict() for meta in registry.list_metas()]
+        self.assertGreaterEqual(len(metas), 4)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            for meta in metas:
+                self.assertIn(f"{meta['icon_id']}:", script_src)
+            return
+
+        harness = (
+            script_src
+            + f"""
+const assert = require('assert');
+const metas = {json.dumps(metas, ensure_ascii=False)};
+assert.ok(AGENT_ICONS.antigravity && AGENT_ICONS.antigravity.d.length > 10);
+assert.ok(AGENT_ICONS.default && AGENT_ICONS.default.d.length > 10);
+for (const meta of metas) {{
+  const spec = AGENT_ICONS[meta.icon_id];
+  assert.ok(spec, 'Missing AGENT_ICONS entry for ' + meta.icon_id);
+  assert.ok(typeof spec.d === 'string' && spec.d.length > 10, 'Invalid SVG path for ' + meta.icon_id);
+  assert.ok(typeof spec.fill === 'string' && spec.fill.length > 0, 'Missing fill for ' + meta.icon_id);
+  assert.strictEqual(resolveAgentIconId(meta.display_name, null), meta.icon_id);
+  assert.strictEqual(resolveAgentIconId('Other', {{ agent: meta.id }}), meta.icon_id);
+  for (const alias of meta.aliases) {{
+    assert.strictEqual(resolveAgentIconId('Other', {{ agent: alias }}), meta.icon_id);
+  }}
+}}
+console.log('ICON_COVERAGE_OK');
+"""
+        )
+        proc = subprocess.run([node_bin, "-e", harness], text=True, capture_output=True, check=True)
+        self.assertIn("ICON_COVERAGE_OK", proc.stdout)
+
+
+MOCK_CLAUDE_SCRIPT = r"""#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+
+if "--version" in sys.argv:
+    print("2.1.341 (Claude Code)")
+    sys.exit(0)
+
+args_log = os.environ.get("MOCK_CLAUDE_ARGS_FILE")
+if args_log:
+    with open(args_log, "w", encoding="utf-8") as fh:
+        json.dump({"argv": sys.argv[1:], "has_claudecode": "CLAUDECODE" in os.environ}, fh)
+
+mode = os.environ.get("MOCK_CLAUDE_MODE", "success")
+sess = os.environ.get("MOCK_CLAUDE_SESSION", "claude-sess-01")
+prompt = sys.stdin.read()
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+emit({"type": "system", "subtype": "init", "session_id": sess, "tools": ["Read", "Bash", "Edit"]})
+
+if mode == "success":
+    emit({
+        "type": "assistant",
+        "session_id": sess,
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "tu-bash-1", "name": "Bash", "input": {"command": "git status"}},
+                {"type": "tool_use", "id": "tu-edit-1", "name": "Edit", "input": {"file_path": "src/foo.py"}},
+            ],
+        },
+    })
+    emit({
+        "type": "user",
+        "session_id": sess,
+        "message": {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "tu-bash-1", "content": "On branch main\n", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "tu-edit-1", "content": [{"type": "text", "text": "Updated src/foo.py"}], "is_error": False},
+            ],
+        },
+    })
+    reply = "Claude reply for: " + prompt.splitlines()[-1]
+    emit({
+        "type": "assistant",
+        "session_id": sess,
+        "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]},
+    })
+    emit({
+        "type": "result",
+        "subtype": "success",
+        "session_id": sess,
+        "is_error": False,
+        "result": reply,
+        "total_cost_usd": 0.0123,
+        "duration_ms": 1400,
+        "usage": {"input_tokens": 200, "output_tokens": 55},
+    })
+    sys.exit(0)
+
+if mode == "error":
+    emit({"type": "result", "subtype": "error_during_execution", "session_id": sess, "is_error": True, "errors": ["Permission denied"]})
+    sys.exit(1)
+
+if mode == "slow":
+    emit({
+        "type": "assistant",
+        "session_id": sess,
+        "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "tu-slow", "name": "Bash", "input": {"command": "sleep 30"}}]},
+    })
+    for _ in range(80):
+        time.sleep(0.15)
+    emit({"type": "result", "subtype": "success", "session_id": sess, "is_error": False, "result": "done slow"})
+    sys.exit(0)
+
+sys.exit(2)
+"""
+
+
+MOCK_OPENCODE_SCRIPT = r"""#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+
+if "--version" in sys.argv:
+    print("opencode v2.0.30")
+    sys.exit(0)
+
+args_log = os.environ.get("MOCK_OPENCODE_ARGS_FILE")
+if args_log:
+    with open(args_log, "w", encoding="utf-8") as fh:
+        json.dump({"argv": sys.argv[1:]}, fh)
+
+mode = os.environ.get("MOCK_OPENCODE_MODE", "success")
+sess = os.environ.get("MOCK_OPENCODE_SESSION", "ses_oc_123456")
+prompt = sys.stdin.read()
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+emit({"type": "step_start", "timestamp": 1767036059000, "sessionID": sess, "part": {"id": "prt_s1", "type": "step-start"}})
+
+if mode == "success":
+    emit({
+        "type": "tool_use",
+        "timestamp": 1767036061200,
+        "sessionID": sess,
+        "part": {
+            "id": "prt_t1",
+            "type": "tool-use",
+            "callID": "call_bash_1",
+            "tool": "bash",
+            "state": {
+                "status": "completed",
+                "input": {"command": "pytest -q"},
+                "output": "3 passed\n",
+                "metadata": {"exit": 0},
+                "time": {"start": 1767036060000, "end": 1767036061200},
+            },
+        },
+    })
+    emit({
+        "type": "tool_use",
+        "timestamp": 1767036062000,
+        "sessionID": sess,
+        "part": {
+            "id": "prt_t2",
+            "type": "tool-use",
+            "callID": "call_edit_1",
+            "tool": "edit",
+            "state": {
+                "status": "completed",
+                "input": {"filePath": "app.py"},
+                "output": "ok",
+                "time": {"start": 1767036061500, "end": 1767036062000},
+            },
+        },
+    })
+    emit({
+        "type": "text",
+        "timestamp": 1767036062500,
+        "sessionID": sess,
+        "part": {"id": "prt_txt1", "type": "text", "text": "OpenCode reply for: " + prompt.splitlines()[-1]},
+    })
+    emit({
+        "type": "step_finish",
+        "timestamp": 1767036063000,
+        "sessionID": sess,
+        "part": {"id": "prt_f1", "type": "step-finish", "reason": "stop", "tokens": {"input": 80, "output": 20, "total": 100}, "cost": 0.002},
+    })
+    sys.exit(0)
+
+if mode == "error":
+    emit({"type": "error", "sessionID": sess, "error": {"name": "ProviderError", "data": {"message": "Rate limited"}}})
+    sys.exit(1)
+
+if mode == "slow":
+    for _ in range(80):
+        time.sleep(0.15)
+    sys.exit(0)
+
+sys.exit(2)
+"""
+
+
+MOCK_PI_SCRIPT = r"""#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+
+if "--version" in sys.argv:
+    print("pi 0.42.0")
+    sys.exit(0)
+
+args_log = os.environ.get("MOCK_PI_ARGS_FILE")
+if args_log:
+    with open(args_log, "w", encoding="utf-8") as fh:
+        json.dump({"argv": sys.argv[1:]}, fh)
+
+mode = os.environ.get("MOCK_PI_MODE", "success")
+sess = os.environ.get("MOCK_PI_SESSION", "pi-sess-9999")
+prompt = sys.stdin.read()
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+emit({"type": "session", "version": 3, "id": sess, "cwd": os.getcwd()})
+
+if mode == "success":
+    emit({"type": "tool_execution_start", "toolCallId": "tc1", "toolName": "bash", "args": {"command": "ls -la"}})
+    emit({"type": "tool_execution_update", "toolCallId": "tc1", "toolName": "bash", "partialResult": "README.md\n"})
+    emit({"type": "tool_execution_end", "toolCallId": "tc1", "toolName": "bash", "result": {"content": [{"type": "text", "text": "README.md\nsrc/"}]}, "isError": False, "durationMs": 600})
+    emit({"type": "tool_execution_start", "toolCallId": "tc2", "toolName": "write", "args": {"path": "notes.md"}})
+    emit({"type": "tool_execution_end", "toolCallId": "tc2", "toolName": "write", "result": "written", "isError": False, "durationMs": 200})
+    emit({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Pi reply for: " + prompt.splitlines()[-1]}],
+            "usage": {"input_tokens": 50, "output_tokens": 25},
+            "stopReason": "stop",
+        },
+    })
+    emit({"type": "agent_end", "messages": []})
+    sys.exit(0)
+
+if mode == "error":
+    emit({"type": "message_end", "message": {"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "Upstream Pi failure"}})
+    sys.exit(1)
+
+if mode == "slow":
+    emit({"type": "tool_execution_start", "toolCallId": "tc-slow", "toolName": "bash", "args": {"command": "sleep 30"}})
+    for _ in range(80):
+        time.sleep(0.15)
+    sys.exit(0)
+
+sys.exit(2)
+"""
+
+
+def _write_exec_script(path: Path, body: str) -> Path:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return path
+
+
+class MultiProviderAdapterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmpdir = Path(self._tmp.name)
+        self.workspace = self.tmpdir / "repo"
+        self.workspace.mkdir()
+        self.mock_codex = make_mock_codex(self.tmpdir)
+        self.mock_claude = _write_exec_script(self.tmpdir / "mock_claude", MOCK_CLAUDE_SCRIPT)
+        self.mock_opencode = _write_exec_script(self.tmpdir / "mock_opencode", MOCK_OPENCODE_SCRIPT)
+        self.mock_pi = _write_exec_script(self.tmpdir / "mock_pi", MOCK_PI_SCRIPT)
+        self.agent_paths = {
+            "codex": str(self.mock_codex),
+            "claude": str(self.mock_claude),
+            "opencode": str(self.mock_opencode),
+            "pi": str(self.mock_pi),
+        }
+
+    def tearDown(self) -> None:
+        for k in (
+            "MOCK_CODEX_MODE",
+            "MOCK_CLAUDE_MODE",
+            "MOCK_CLAUDE_ARGS_FILE",
+            "MOCK_OPENCODE_MODE",
+            "MOCK_OPENCODE_ARGS_FILE",
+            "MOCK_PI_MODE",
+            "MOCK_PI_ARGS_FILE",
+            "CLAUDECODE",
+            "AGENT_ROOM_DEFAULT_AGENT",
+        ):
+            os.environ.pop(k, None)
+        self._tmp.cleanup()
+
+    def test_claude_adapter_review_work_resume_error_and_env_scrub(self) -> None:
+        args_file = self.tmpdir / "claude_args.json"
+        os.environ["MOCK_CLAUDE_MODE"] = "success"
+        os.environ["MOCK_CLAUDE_ARGS_FILE"] = str(args_file)
+        os.environ["CLAUDECODE"] = "1"
+        events = EventStore(data_dir=self.tmpdir / "claude_data")
+        turns = TurnManager(events, default_workspace=self.workspace, agent_paths=self.agent_paths, allow_edits=True)
+
+        # 1. Review mode enforces plan + disallowedTools and strips CLAUDECODE
+        rec = turns.start_turn({"agent": "cc", "message": "review auth", "mode": "review"})
+        self.assertTrue(rec.done_event.wait(timeout=10))
+        self.assertEqual(rec.status, "completed")
+        self.assertEqual(rec.agent, "claude")
+        self.assertEqual(rec.agent_display_name, "Claude")
+        self.assertEqual(rec.thread_id, "claude-sess-01")
+        self.assertEqual(rec.resume_command, "claude --resume claude-sess-01")
+        self.assertEqual(len(rec.answers), 1)  # Must NOT duplicate text from assistant + result
+        self.assertIn("Claude reply for: review auth", rec.answers[0])
+        self.assertEqual(rec.changed_files, ["src/foo.py"])
+        self.assertEqual(rec.tool_count, 2)
+        self.assertEqual(rec.usage["cost_usd"], 0.0123)
+
+        recorded = json.loads(args_file.read_text(encoding="utf-8"))
+        self.assertFalse(recorded["has_claudecode"])
+        self.assertIn("--permission-mode", recorded["argv"])
+        self.assertIn("plan", recorded["argv"])
+        self.assertIn("--disallowedTools", recorded["argv"])
+
+        # 2. Work mode with resume & model
+        rec_work = turns.start_turn({
+            "agent": "claude",
+            "message": "apply fix",
+            "mode": "work",
+            "model": "sonnet",
+            "thread_id": "claude-sess-01",
+        })
+        self.assertTrue(rec_work.done_event.wait(timeout=10))
+        self.assertEqual(rec_work.status, "completed")
+        recorded_w = json.loads(args_file.read_text(encoding="utf-8"))
+        self.assertIn("acceptEdits", recorded_w["argv"])
+        self.assertIn("--resume", recorded_w["argv"])
+        self.assertIn("claude-sess-01", recorded_w["argv"])
+        self.assertIn("--model", recorded_w["argv"])
+        self.assertIn("sonnet", recorded_w["argv"])
+
+        # 3. Error result fails cleanly
+        os.environ["MOCK_CLAUDE_MODE"] = "error"
+        rec_err = turns.start_turn({"agent": "claude", "message": "fail me", "mode": "review"})
+        self.assertTrue(rec_err.done_event.wait(timeout=10))
+        self.assertEqual(rec_err.status, "failed")
+        self.assertIn("Permission denied", rec_err.error)
+
+    def test_opencode_adapter_review_work_resume_and_error(self) -> None:
+        args_file = self.tmpdir / "opencode_args.json"
+        os.environ["MOCK_OPENCODE_MODE"] = "success"
+        os.environ["MOCK_OPENCODE_ARGS_FILE"] = str(args_file)
+        events = EventStore(data_dir=self.tmpdir / "oc_data")
+        turns = TurnManager(events, default_workspace=self.workspace, agent_paths=self.agent_paths, allow_edits=True)
+
+        rec = turns.start_turn({"agent": "oc", "message": "audit api", "mode": "review"})
+        self.assertTrue(rec.done_event.wait(timeout=10))
+        self.assertEqual(rec.status, "completed")
+        self.assertEqual(rec.agent, "opencode")
+        self.assertEqual(rec.agent_display_name, "OpenCode")
+        self.assertEqual(rec.thread_id, "ses_oc_123456")
+        self.assertEqual(rec.resume_command, "opencode -s ses_oc_123456")
+        self.assertIn("OpenCode reply for: audit api", rec.answers[0])
+        self.assertEqual(rec.changed_files, ["app.py"])
+        self.assertEqual(rec.usage["total_tokens"], 100)
+
+        recorded = json.loads(args_file.read_text(encoding="utf-8"))
+        self.assertIn("--format", recorded["argv"])
+        self.assertIn("json", recorded["argv"])
+        self.assertIn("--agent", recorded["argv"])
+        self.assertIn("plan", recorded["argv"])
+
+        tool_events = [e for e in events.snapshot(after_rev=0)["events"] if e["kind"] == "工具"]
+        self.assertEqual(len(tool_events), 2)
+        self.assertEqual(tool_events[0]["actor"], "OpenCode")
+        self.assertEqual(tool_events[0]["meta"]["agent"], "opencode")
+        self.assertEqual(tool_events[0]["meta"]["duration_seconds"], 1.2)
+
+        # Work + resume
+        rec_w = turns.start_turn({
+            "agent": "opencode",
+            "message": "patch bug",
+            "mode": "work",
+            "model": "anthropic/claude-sonnet-4",
+            "thread_id": "ses_oc_123456",
+        })
+        self.assertTrue(rec_w.done_event.wait(timeout=10))
+        recorded_w = json.loads(args_file.read_text(encoding="utf-8"))
+        self.assertIn("--auto", recorded_w["argv"])
+        self.assertIn("--session", recorded_w["argv"])
+        self.assertIn("ses_oc_123456", recorded_w["argv"])
+
+        # Error
+        os.environ["MOCK_OPENCODE_MODE"] = "error"
+        rec_err = turns.start_turn({"agent": "opencode", "message": "fail", "mode": "review"})
+        self.assertTrue(rec_err.done_event.wait(timeout=10))
+        self.assertEqual(rec_err.status, "failed")
+        self.assertIn("Rate limited", rec_err.error)
+
+    def test_pi_adapter_review_work_resume_and_error(self) -> None:
+        args_file = self.tmpdir / "pi_args.json"
+        os.environ["MOCK_PI_MODE"] = "success"
+        os.environ["MOCK_PI_ARGS_FILE"] = str(args_file)
+        events = EventStore(data_dir=self.tmpdir / "pi_data")
+        turns = TurnManager(events, default_workspace=self.workspace, agent_paths=self.agent_paths, allow_edits=True)
+
+        rec = turns.start_turn({"agent": "pi-coding-agent", "message": "inspect repo", "mode": "review"})
+        self.assertTrue(rec.done_event.wait(timeout=10))
+        self.assertEqual(rec.status, "completed")
+        self.assertEqual(rec.agent, "pi")
+        self.assertEqual(rec.agent_display_name, "Pi")
+        self.assertEqual(rec.thread_id, "pi-sess-9999")
+        self.assertEqual(rec.resume_command, "pi --session pi-sess-9999")
+        self.assertIn("Pi reply for: inspect repo", rec.answers[0])
+        self.assertEqual(rec.changed_files, ["notes.md"])
+
+        recorded = json.loads(args_file.read_text(encoding="utf-8"))
+        self.assertIn("--mode", recorded["argv"])
+        self.assertIn("json", recorded["argv"])
+        self.assertIn("--tools", recorded["argv"])
+        self.assertIn("read,grep,find,ls", recorded["argv"])
+
+        # Work + resume omits read-only --tools restriction
+        rec_w = turns.start_turn({
+            "agent": "pi",
+            "message": "edit file",
+            "mode": "work",
+            "thread_id": "pi-sess-9999",
+        })
+        self.assertTrue(rec_w.done_event.wait(timeout=10))
+        recorded_w = json.loads(args_file.read_text(encoding="utf-8"))
+        self.assertNotIn("--tools", recorded_w["argv"])
+        self.assertIn("--session", recorded_w["argv"])
+        self.assertIn("pi-sess-9999", recorded_w["argv"])
+
+        # Error
+        os.environ["MOCK_PI_MODE"] = "error"
+        rec_err = turns.start_turn({"agent": "pi", "message": "err", "mode": "review"})
+        self.assertTrue(rec_err.done_event.wait(timeout=10))
+        self.assertEqual(rec_err.status, "failed")
+        self.assertIn("Upstream Pi failure", rec_err.error)
+
+    def test_agent_providers_mcp_tool_and_default_precedence(self) -> None:
+        os.environ["AGENT_ROOM_DEFAULT_AGENT"] = "claude"
+        rooms = RoomManager(data_dir=self.tmpdir / "prov_data")
+        turns = TurnManager(default_workspace=self.workspace, agent_paths=self.agent_paths)
+        out_buf = io.BytesIO()
+        srv = McpServer(
+            rooms=rooms,
+            turns=turns,
+            panel_html_path=ROOT / "ui" / "panel.html",
+            stdin=io.BytesIO(),
+            stdout=out_buf,
+        )
+        try:
+            srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            srv.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "agent_providers", "arguments": {}}})
+            msgs = {
+                m["id"]: m
+                for m in (json.loads(l) for l in out_buf.getvalue().decode("utf-8").splitlines() if l.strip())
+                if m.get("id") is not None
+            }
+            tools = {t["name"]: t for t in msgs[1]["result"]["tools"]}
+            self.assertIn("agent_providers", tools)
+            self.assertIn("agent", tools["agent_turn"]["inputSchema"]["properties"])
+            self.assertIn("agent", tools["agent_status"]["inputSchema"]["properties"])
+            self.assertIn("agent", tools["agent_cancel"]["inputSchema"]["properties"])
+
+            sc = msgs[2]["result"]["structuredContent"]
+            self.assertEqual(sc["default_agent"], "claude")
+            by_id = {p["id"]: p for p in sc["providers"]}
+            self.assertEqual(set(by_id.keys()), {"codex", "claude", "opencode", "pi"})
+            self.assertTrue(by_id["claude"]["default"])
+            self.assertTrue(by_id["claude"]["available"])
+            self.assertIn("2.1.341", by_id["claude"]["version"])
+            self.assertIn("opencode v2.0.30", by_id["opencode"]["version"])
+            self.assertIn("pi 0.42.0", by_id["pi"]["version"])
+        finally:
+            srv.shutdown()
+
+
+class MultiBotGroupChatTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmpdir = Path(self._tmp.name)
+        self.workspace = self.tmpdir / "repo"
+        self.workspace.mkdir()
+        self.data_dir = self.tmpdir / "plugin_data"
+        self.mock_codex = make_mock_codex(self.tmpdir)
+        self.mock_claude = _write_exec_script(self.tmpdir / "mock_claude", MOCK_CLAUDE_SCRIPT)
+        self.agent_paths = {
+            "codex": str(self.mock_codex),
+            "claude": str(self.mock_claude),
+        }
+        self.rooms = RoomManager(data_dir=self.data_dir)
+        self.turns = TurnManager(
+            default_workspace=self.workspace,
+            agent_paths=self.agent_paths,
+            allow_edits=True,
+            max_concurrent=4,
+            state_dir=self.data_dir,
+        )
+        self.out_buf = io.BytesIO()
+        self.server = McpServer(
+            rooms=self.rooms,
+            turns=self.turns,
+            panel_html_path=ROOT / "ui" / "panel.html",
+            stdin=io.BytesIO(),
+            stdout=self.out_buf,
+        )
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        for k in ("MOCK_CODEX_MODE", "MOCK_CLAUDE_MODE"):
+            os.environ.pop(k, None)
+        self._tmp.cleanup()
+
+    def _wait_reply(self, req_id: int, timeout: float = 10.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self.server._write_lock:
+                raw = self.out_buf.getvalue()
+            for line in raw.decode("utf-8").splitlines():
+                if not line.strip():
+                    continue
+                msg = json.loads(line)
+                if msg.get("id") == req_id:
+                    return msg
+            time.sleep(0.05)
+        self.fail(f"Timed out waiting for reply id={req_id}")
+
+    def test_same_room_parallel_review_threads_map_live_state_and_cross_agent_work_lock(self) -> None:
+        os.environ["MOCK_CODEX_MODE"] = "slow"
+        os.environ["MOCK_CLAUDE_MODE"] = "slow"
+        write_session_context(self.data_dir, conversation_id="conv-group-1", workspace_paths=[str(self.workspace)])
+
+        # 1. Start Codex AND Claude concurrently in the SAME room in review mode!
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "agent_turn", "arguments": {"agent": "codex", "message": "codex review", "mode": "review", "wait_seconds": 0}},
+        })
+        r_codex = self._wait_reply(1)["result"]["structuredContent"]
+        room_id = r_codex["room_id"]
+
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "agent_turn", "arguments": {"agent": "claude", "room_id": room_id, "message": "claude review", "mode": "review", "wait_seconds": 0}},
+        })
+        r_claude = self._wait_reply(2)["result"]["structuredContent"]
+        self.assertEqual(r_claude["room_id"], room_id)
+
+        time.sleep(0.35)
+        active = self.turns.active_summaries(room_id=room_id)
+        self.assertEqual(len(active), 2)
+        self.assertEqual({a["agent"] for a in active}, {"codex", "claude"})
+
+        # Room threads map records BOTH agents' sessions inside the same Room!
+        room_meta = self.rooms.get_room(room_id)
+        self.assertIsNotNone(room_meta)
+        assert room_meta is not None
+        self.assertIn("codex", room_meta["threads"])
+        self.assertIn("claude", room_meta["threads"])
+
+        # Same (room_id, agent) MUST be rejected by Tier 1 lock
+        with self.assertRaises(RuntimeError):
+            self.turns.start_turn({"agent": "codex", "message": "dup codex", "mode": "review"}, room_id=room_id, event_store=self.rooms.get_store(room_id))
+
+        # Verify Sidecar store.mjs reads BOTH concurrent turns in active_turns!
+        node_bin = shutil.which("node")
+        if node_bin:
+            store_mjs = (ROOT / "sidecars" / "agent_panel" / "store.mjs").as_uri()
+            node_check = f"""
+import assert from 'node:assert';
+import {{ SidecarRoomStore }} from {json.dumps(store_mjs)};
+const st = new SidecarRoomStore({json.dumps(str(self.data_dir))});
+const snap = st.getSnapshot({{ conversationId: 'conv-group-1', roomId: {json.dumps(room_id)} }});
+assert.strictEqual(snap.active_turns.length, 2);
+assert.strictEqual(snap.rooms[0].running, true);
+assert.strictEqual(snap.rooms[0].running_agents.length, 2);
+console.log('MULTI_LIVE_OK');
+"""
+            p_node = subprocess.run([node_bin, "--input-type=module", "-e", node_check], text=True, capture_output=True, check=True)
+            self.assertIn("MULTI_LIVE_OK", p_node.stdout)
+
+        # Ambiguous agent_cancel(room_id=...) without agent MUST raise ValueError
+        with self.assertRaises(ValueError):
+            self.turns.cancel(room_id=room_id)
+
+        # Cross-process room-wide panel_api.py cancel stops BOTH running agents cleanly (no race!)
+        panel_api = str(ROOT / "scripts" / "panel_api.py")
+        p_cancel = subprocess.run(
+            [sys.executable, panel_api, "cancel", "--data-dir", str(self.data_dir), "--conversation-id", "conv-group-1", "--room-id", room_id],
+            text=True, capture_output=True, check=True,
+        )
+        self.assertTrue(json.loads(p_cancel.stdout)["cancelled"])
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and self.turns.is_room_running(room_id):
+            time.sleep(0.05)
+        self.assertFalse(self.turns.is_room_running(room_id))
+
+        # 2. Cross-agent Tier 3 lock: Codex in mode='work' blocks Claude mode='work' on the SAME workspace!
+        store_w1 = self.rooms.get_store(room_id)
+        w_codex = self.turns.start_turn({"agent": "codex", "message": "edit", "mode": "work"}, room_id=room_id, event_store=store_w1)
+        time.sleep(0.2)
+        with self.assertRaises(RuntimeError) as ctx:
+            self.turns.start_turn(
+                {"agent": "claude", "message": "conflict edit", "mode": "work"},
+                room_id="rm-other-work",
+                event_store=EventStore(data_dir=self.tmpdir / "other_work"),
+            )
+        self.assertIn("Parallel `work` edits", str(ctx.exception))
+
+        # Claude in mode='review' on the SAME workspace IS allowed while Codex runs work!
+        r_claude_ro = self.turns.start_turn({"agent": "claude", "message": "read only check", "mode": "review"}, room_id=room_id, event_store=store_w1)
+        time.sleep(0.2)
+        self.assertEqual(r_claude_ro.status, "running")
+        self.turns.shutdown()
+        self.assertTrue(w_codex.done_event.wait(timeout=5))
+        self.assertTrue(r_claude_ro.done_event.wait(timeout=5))
+
+    def test_legacy_v03_rooms_json_backward_compat_threads_map(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "compat"
+            d.mkdir()
+            (d / "rooms.json").write_text(
+                json.dumps(
+                    {
+                        "rooms": {
+                            "rm-old1": {
+                                "room_id": "rm-old1",
+                                "title": "Legacy Room",
+                                "workspace": str(self.workspace),
+                                "conversation_id": "conv-old",
+                                "thread_id": "11111111-2222-3333-4444-555555555555",
+                                "started": True,
+                                "created_at": "2026-12-09T00:00:00Z",
+                                "updated_at": "2026-12-09T00:01:00Z",
+                            }
+                        },
+                        "active_by_conversation": {"conv-old": "rm-old1"},
+                        "focused_room_id": "rm-old1",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rm = RoomManager(data_dir=d)
+            meta = rm.get_room("rm-old1")
+            self.assertIsNotNone(meta)
+            assert meta is not None
+            self.assertEqual(meta["default_agent"], "codex")
+            self.assertEqual(meta["threads"], {"codex": "11111111-2222-3333-4444-555555555555"})
+            rm.bind_thread("rm-old1", "claude-sess-new", agent="claude")
+            updated = rm.get_room("rm-old1")
+            assert updated is not None
+            self.assertEqual(updated["threads"]["codex"], "11111111-2222-3333-4444-555555555555")
+            self.assertEqual(updated["threads"]["claude"], "claude-sess-new")
+            self.assertEqual(updated["default_agent"], "codex")
 
 
 if __name__ == "__main__":

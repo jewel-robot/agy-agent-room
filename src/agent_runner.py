@@ -1,23 +1,24 @@
-"""Codex CLI discovery, process-tree cleanup, JSONL parsing, and multi-room turn management."""
+"""Multi-agent CLI runner, process-tree cleanup, unified streaming, and tiered concurrency locks."""
 from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+import inspect
 import json
 import os
 from pathlib import Path
 import queue
 import re
-import shutil
 import signal
 import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
 
 from .events import EventStore, _ensure_private_dir, open_private_file
+from .providers import AgentAdapter, AgentRegistry, CodexAdapter, UnifiedEvent, build_child_env
 
 
 DEFAULT_TIMEOUT_SECONDS = 600
@@ -25,97 +26,17 @@ MAX_TIMEOUT_SECONDS = 3600
 MIN_TIMEOUT_SECONDS = 10
 DEFAULT_MAX_CONCURRENT = 3
 MAX_CONCURRENT_LIMIT = 8
-SAFE_THREAD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$")
-SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
-
-TOOL_FIELDS = {
-    "command_execution": ("command", "exit_code", "status", "aggregated_output"),
-    "file_change": ("changes", "status"),
-    "mcp_tool_call": ("server", "tool", "arguments", "status", "error", "result"),
-    "web_search": ("query",),
-    "collab_tool_call": ("tool", "receiver_thread_ids", "status"),
-    "todo_list": ("items",),
-}
+SAFE_THREAD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$")
+SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$")
 
 
 class TurnCancelledError(RuntimeError):
-    """Raised when a turn request is cancelled before Codex starts."""
+    """Raised when a turn request is cancelled before the CLI starts."""
 
 
 def find_native_codex(explicit_path: Optional[str] = None) -> str:
-    """Locate the native Codex CLI executable across Windows, macOS, and Linux."""
-    candidate = explicit_path or os.environ.get("AGENT_ROOM_CODEX_PATH")
-    if candidate:
-        resolved = Path(candidate).expanduser()
-        if not resolved.exists():
-            raise ValueError(f"Configured Codex executable not found: {candidate}")
-        if os.name == "nt" and resolved.suffix.lower() != ".exe":
-            raise ValueError("--codex must point to codex.exe on Windows.")
-        return str(resolved)
-
-    found = shutil.which("codex.exe" if os.name == "nt" else "codex")
-    if found:
-        if os.name != "nt" or Path(found).suffix.lower() == ".exe":
-            return found
-
-    if os.name == "nt":
-        shim = shutil.which("codex.cmd")
-        if shim:
-            package = Path(shim).parent / "node_modules" / "@openai" / "codex"
-            arch_hint = (os.environ.get("PROCESSOR_ARCHITECTURE") or "").lower()
-            for folder in (package / "node_modules" / "@openai", package / "vendor"):
-                if not folder.exists():
-                    continue
-                matches = sorted(folder.glob("**/codex/codex.exe"))
-                if len(matches) == 1:
-                    return str(matches[0])
-                if len(matches) > 1:
-                    if "arm" in arch_hint:
-                        preferred = [m for m in matches if "arm" in str(m).lower() or "aarch64" in str(m).lower()]
-                    else:
-                        preferred = [m for m in matches if "x86_64" in str(m).lower() or "x64" in str(m).lower()]
-                    if preferred:
-                        return str(preferred[0])
-                    return str(matches[0])
-    else:
-        home = Path.home()
-        extra_dirs = [
-            home / ".local" / "bin",
-            Path("/opt/homebrew/bin"),
-            Path("/usr/local/bin"),
-            home / ".volta" / "bin",
-            home / ".npm-global" / "bin",
-        ]
-        nvm_versions = home / ".nvm" / "versions" / "node"
-        if nvm_versions.is_dir():
-            for node_dir in sorted(nvm_versions.iterdir(), reverse=True):
-                extra_dirs.append(node_dir / "bin")
-        for directory in extra_dirs:
-            exe = directory / "codex"
-            if exe.is_file() and os.access(str(exe), os.X_OK):
-                return str(exe)
-
-    raise ValueError(
-        "Native Codex executable not found. Ensure `codex` is installed and on PATH, "
-        "or set --codex / AGENT_ROOM_CODEX_PATH."
-    )
-
-
-def build_child_env(codex_bin: str) -> Dict[str, str]:
-    """Ensure the directory containing `codex` (e.g. nvm node bin) is on child PATH."""
-    env = dict(os.environ)
-    bin_dirs: List[str] = []
-    raw_path = Path(codex_bin)
-    for candidate in (raw_path.parent, raw_path.resolve().parent):
-        text = str(candidate)
-        if text and text not in bin_dirs:
-            bin_dirs.append(text)
-    current_path = env.get("PATH") or ""
-    parts = [p for p in current_path.split(os.pathsep) if p]
-    prepend = [d for d in bin_dirs if d not in parts]
-    if prepend:
-        env["PATH"] = os.pathsep.join(prepend + parts)
-    return env
+    """Backward-compatible helper to locate the native Codex CLI executable."""
+    return CodexAdapter().find_binary(explicit_path)
 
 
 def validate_thread_id(raw: Optional[str]) -> Optional[str]:
@@ -127,9 +48,9 @@ def validate_thread_id(raw: Optional[str]) -> Optional[str]:
     try:
         return str(uuid.UUID(value))
     except ValueError:
-        if SAFE_THREAD_RE.match(value):
+        if SAFE_THREAD_RE.match(value) and ".." not in value:
             return value
-        raise ValueError("thread_id must be a valid Codex session UUID.")
+        raise ValueError("thread_id must be a valid session ID.")
 
 
 def validate_model(raw: Optional[str]) -> Optional[str]:
@@ -157,7 +78,7 @@ def resolve_workspace(
     allowed_roots: List[Path],
     roots_provider: Optional[Callable[[], List[Path]]] = None,
 ) -> Path:
-    """Resolve and validate the workspace directory for a Codex turn."""
+    """Resolve and validate the workspace directory for an agent turn."""
     chosen: Optional[Path] = None
     if requested is not None:
         if not isinstance(requested, str) or not requested.strip():
@@ -293,26 +214,29 @@ def terminate_process(process: subprocess.Popen, grace_seconds: float = 1.5) -> 
         time.sleep(0.05)
 
 
-def _extract_error_message(event: Dict[str, Any], default: str) -> str:
-    err = event.get("error")
-    if isinstance(err, dict):
-        msg = err.get("message") or err.get("detail") or err.get("code")
-        if msg:
-            return str(msg)
-    elif isinstance(err, str) and err.strip():
-        return err.strip()
-    msg = event.get("message")
-    if isinstance(msg, str) and msg.strip():
-        return msg.strip()
-    return default
-
-
-def _format_cmd_summary(command: str) -> str:
-    first = command.strip().splitlines()[0] if command.strip() else ""
-    m = re.match(r"^(?:/\S+/)?(?:ba|z|da)?sh\s+-[a-zA-Z]*c\s+(['\"])(.*)\1$", first)
-    if m:
-        first = m.group(2).strip()
-    return first[:90]
+def _invoke_thread_callback(
+    cb: Optional[Callable[..., None]],
+    room_id: str,
+    thread_id: str,
+    agent_id: str,
+) -> None:
+    if cb is None:
+        return
+    try:
+        sig = inspect.signature(cb)
+        params = list(sig.parameters.values())
+        accepts_three = any(
+            p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params
+        ) or len(params) >= 3
+        if accepts_three:
+            cb(room_id, thread_id, agent_id)
+        else:
+            cb(room_id, thread_id)
+    except Exception:
+        try:
+            cb(room_id, thread_id)
+        except Exception:
+            pass
 
 
 @dataclass
@@ -324,6 +248,9 @@ class TurnRecord:
     workspace: str
     started_at: float
     timeout_seconds: int
+    agent: str = "codex"
+    agent_display_name: str = "Codex"
+    resume_command: Optional[str] = None
     started_epoch_ms: int = field(default_factory=lambda: int(time.time() * 1000))
     thread_id: Optional[str] = None
     model: Optional[str] = None
@@ -332,7 +259,7 @@ class TurnRecord:
     answers: List[str] = field(default_factory=list)
     changed_files: List[str] = field(default_factory=list)
     tool_count: int = 0
-    last_activity: str = "正在启动 Codex…"
+    last_activity: str = ""
     error: str = ""
     usage: Optional[Dict[str, Any]] = None
     done_event: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -341,6 +268,10 @@ class TurnRecord:
     terminated: bool = False
     process: Optional[subprocess.Popen] = field(default=None, repr=False)
     request_id: Any = None
+
+    def __post_init__(self) -> None:
+        if not self.last_activity:
+            self.last_activity = f"正在启动 {self.agent_display_name}…"
 
     def elapsed_seconds(self) -> float:
         end = self.finished_at if self.finished_at is not None else time.monotonic()
@@ -351,10 +282,13 @@ class TurnRecord:
             "turn_id": self.turn_id,
             "room_id": self.room_id,
             "room_title": self.room_title,
+            "agent": self.agent,
+            "agent_display_name": self.agent_display_name,
             "status": self.status,
             "mode": self.mode,
             "workspace": self.workspace,
             "thread_id": self.thread_id,
+            "resume_command": self.resume_command,
             "model": self.model,
             "elapsed_seconds": self.elapsed_seconds(),
             "started_epoch_ms": self.started_epoch_ms,
@@ -372,11 +306,13 @@ class TurnRecord:
         return data
 
     def format_result_text(self) -> str:
-        header = f"Codex · {self.thread_id or 'unknown'} · {self.turn_id} · room:{self.room_id}"
+        header = f"{self.agent_display_name} · {self.thread_id or 'unknown'} · {self.turn_id} · room:{self.room_id}"
         if self.status == "completed":
             parts = [header, "\n\n".join(self.answers)]
             if self.changed_files:
                 parts.append("已变更文件: " + ", ".join(self.changed_files[:20]))
+            if self.resume_command:
+                parts.append(f"终端续接: `{self.resume_command}`")
             return "\n\n".join(parts)
         if self.status == "running":
             return (
@@ -385,7 +321,7 @@ class TurnRecord:
                 f"请调用 `agent_status`（传入 `turn_id=\"{self.turn_id}\"` 或 `room_id=\"{self.room_id}\"` 与 `wait_seconds`）"
                 f"继续等待结果，或调用 `agent_cancel` 终止本轮。"
             )
-        notes = [f"Codex turn {self.status} ({header}): {self.error or 'No completed agent response.'}"]
+        notes = [f"{self.agent_display_name} turn {self.status} ({header}): {self.error or 'No completed agent response.'}"]
         if self.changed_files:
             notes.append(
                 "注意：失败/中止前工作区已记录文件变更，请检查 git diff："
@@ -397,14 +333,14 @@ class TurnRecord:
 
 
 class TurnManager:
-    """Manages multi-room Codex turn execution with tiered concurrency locks.
+    """Manages multi-room, multi-agent turn execution with 4-tier concurrency locks.
 
     Locking rules:
-    - Same `room_id`: strictly exclusive.
-    - Same `thread_id`: strictly exclusive (prevents corrupting a Codex session).
-    - Same `workspace` with `mode='work'`: strictly exclusive (prevents write conflicts).
-    - Different rooms in `mode='review'` (or different workspaces): run concurrently up to
-      `max_concurrent`.
+    - Tier 1: Same `(room_id, agent)` strictly exclusive.
+    - Tier 2: Same `(agent, thread_id)` strictly exclusive across all rooms.
+    - Tier 3: Same `workspace` with `mode='work'` strictly exclusive across ALL agents & rooms.
+    - Tier 4: Global concurrency ceiling `max_concurrent`.
+    Different agents in the SAME room in `mode='review'` run concurrently!
     """
 
     def __init__(
@@ -414,6 +350,9 @@ class TurnManager:
         default_workspace: Optional[Path] = None,
         allowed_roots: Optional[List[Path]] = None,
         codex_path: Optional[str] = None,
+        agent_paths: Optional[Dict[str, Optional[str]]] = None,
+        default_agent: Optional[str] = None,
+        registry: Optional[AgentRegistry] = None,
         allow_edits: bool = True,
         default_timeout: int = DEFAULT_TIMEOUT_SECONDS,
         max_concurrent: int = DEFAULT_MAX_CONCURRENT,
@@ -423,36 +362,53 @@ class TurnManager:
         self.default_workspace = default_workspace
         self.allowed_roots = list(allowed_roots or [])
         self.codex_path = codex_path
+        overrides: Dict[str, Optional[str]] = dict(agent_paths or {})
+        if codex_path and "codex" not in overrides:
+            overrides["codex"] = codex_path
+        if registry is not None:
+            self.registry = registry
+            for aid, bpath in overrides.items():
+                if bpath:
+                    self.registry.set_path_override(aid, bpath)
+        else:
+            self.registry = AgentRegistry(path_overrides=overrides, default_agent=default_agent)
         self.allow_edits = allow_edits
         self.default_timeout = max(MIN_TIMEOUT_SECONDS, min(MAX_TIMEOUT_SECONDS, int(default_timeout)))
         self.max_concurrent = max(1, min(MAX_CONCURRENT_LIMIT, int(max_concurrent)))
         self.state_dir: Optional[Path] = _ensure_private_dir(state_dir) if state_dir is not None else None
         self._lock = threading.Lock()
-        self._active_by_room: Dict[str, TurnRecord] = {}
-        self._history: deque = deque(maxlen=60)
+        self._active_turns: Dict[Tuple[str, str], TurnRecord] = {}
+        self._history: deque = deque(maxlen=80)
         self._by_id: Dict[str, TurnRecord] = {}
 
     def set_state_dir(self, state_dir: Optional[Path]) -> None:
         self.state_dir = _ensure_private_dir(state_dir) if state_dir is not None else None
 
+    def resolve_agent(self, raw_agent: Optional[str] = None, *, room_default: Optional[str] = None) -> AgentAdapter:
+        return self.registry.resolve(raw_agent, room_default=room_default)
+
     def _persist_live_state(self) -> None:
         if self.state_dir is None:
             return
         with self._lock:
-            active_by_room = {
-                rid: rec.to_summary(include_answer=False)
-                for rid, rec in self._active_by_room.items()
-                if rec.status == "running"
-            }
+            active_by_room: Dict[str, Dict[str, Any]] = {}
+            active_turns_by_room: Dict[str, List[Dict[str, Any]]] = {}
+            for (rid, _agent), rec in self._active_turns.items():
+                if rec.status != "running":
+                    continue
+                summary = rec.to_summary(include_answer=False)
+                active_by_room[rid] = summary
+                active_turns_by_room.setdefault(rid, []).append(summary)
             recent_by_room: Dict[str, List[Dict[str, Any]]] = {}
             for rec in reversed(self._history):
                 bucket = recent_by_room.setdefault(rec.room_id, [])
-                if len(bucket) < 5:
+                if len(bucket) < 8:
                     bucket.append(rec.to_summary(include_answer=False))
         payload = {
             "pid": os.getpid(),
             "updated_at": time.time(),
             "active_by_room": active_by_room,
+            "active_turns_by_room": active_turns_by_room,
             "recent_by_room": recent_by_room,
         }
         try:
@@ -472,13 +428,12 @@ class TurnManager:
         except OSError:
             pass
 
-    def _consume_cancel_signal(self, room_id: str) -> Optional[str]:
-        if self.state_dir is None or not room_id:
-            return None
-        cancel_file = self.state_dir / "cancel_requests" / f"{room_id}.cancel"
+    def _read_cancel_file(self, cancel_file: Path) -> Optional[Dict[str, Any]]:
         if not cancel_file.exists() or cancel_file.is_symlink():
             return None
         reason = "在面板中手动取消"
+        agent: Optional[str] = None
+        ts: Optional[float] = None
         try:
             fd = open_private_file(cancel_file, os.O_RDONLY, 0o600)
             with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
@@ -486,16 +441,79 @@ class TurnManager:
             if raw:
                 try:
                     data = json.loads(raw)
-                    if isinstance(data, dict) and isinstance(data.get("reason"), str) and data["reason"].strip():
-                        reason = data["reason"].strip()
+                    if isinstance(data, dict):
+                        if isinstance(data.get("reason"), str) and data["reason"].strip():
+                            reason = data["reason"].strip()
+                        if isinstance(data.get("agent"), str) and data["agent"].strip():
+                            agent = data["agent"].strip().lower()
+                        if isinstance(data.get("ts"), (int, float)):
+                            ts = float(data["ts"])
                 except ValueError:
                     pass
         except OSError:
-            pass
+            return None
+        return {"reason": reason, "agent": agent, "ts": ts}
+
+    def _clear_stale_cancel_signals(self, room_id: str, agent: str) -> None:
+        if self.state_dir is None or not room_id:
+            return
+        cancel_dir = self.state_dir / "cancel_requests"
+        agent_file = cancel_dir / f"{room_id}__{agent}.cancel"
         try:
-            cancel_file.unlink()
+            if agent_file.exists() and not agent_file.is_symlink():
+                agent_file.unlink()
         except OSError:
             pass
+        # Only remove room-wide cancel file if no other turn in this room is already running
+        with self._lock:
+            other_running = any(
+                r.status == "running" and r.room_id == room_id and r.agent != agent
+                for r in self._active_turns.values()
+            )
+        if not other_running:
+            room_file = cancel_dir / f"{room_id}.cancel"
+            try:
+                if room_file.exists() and not room_file.is_symlink():
+                    room_file.unlink()
+            except OSError:
+                pass
+
+    def _poll_cancel_signal(self, record: TurnRecord) -> Optional[str]:
+        """Check for per-(room, agent) or room-wide external cancel signals without multi-bot races."""
+        if self.state_dir is None or not record.room_id:
+            return None
+        cancel_dir = self.state_dir / "cancel_requests"
+
+        # 1. Exact per-agent cancel signal
+        agent_file = cancel_dir / f"{record.room_id}__{record.agent}.cancel"
+        agent_sig = self._read_cancel_file(agent_file)
+        if agent_sig is not None:
+            try:
+                agent_file.unlink()
+            except OSError:
+                pass
+            return agent_sig["reason"]
+
+        # 2. Room-wide cancel signal (may optionally specify target `agent`)
+        room_file = cancel_dir / f"{record.room_id}.cancel"
+        room_sig = self._read_cancel_file(room_file)
+        if room_sig is None:
+            return None
+
+        target_agent = room_sig.get("agent")
+        if target_agent and target_agent != record.agent:
+            # Intended for a sibling agent in the same room — leave it for that sibling
+            return None
+
+        try:
+            room_file.unlink()
+        except OSError:
+            pass
+
+        reason = room_sig["reason"]
+        if not target_agent:
+            # Broadcast cancellation to ALL running turns in this room atomically!
+            self.cancel_room(record.room_id, reason=reason)
         return reason
 
     def start_turn(
@@ -504,15 +522,16 @@ class TurnManager:
         *,
         room_id: str = "default",
         room_title: str = "Agent Room",
+        room_default_agent: Optional[str] = None,
         event_store: Optional[EventStore] = None,
         resolved_workspace: Optional[Path] = None,
         request_id: Any = None,
         progress_cb: Optional[Callable[[int, str], None]] = None,
         roots_provider: Optional[Callable[[], List[Path]]] = None,
         is_cancelled_cb: Optional[Callable[[], bool]] = None,
-        on_thread_started: Optional[Callable[[str, str], None]] = None,
+        on_thread_started: Optional[Callable[..., None]] = None,
     ) -> TurnRecord:
-        """Validate arguments, enforce tiered locks, and launch Codex on a daemon thread."""
+        """Validate arguments, enforce 4-tier concurrency locks, and launch the selected CLI agent."""
         if not isinstance(params, dict):
             raise ValueError("Tool arguments must be a JSON object.")
         if is_cancelled_cb is not None and is_cancelled_cb():
@@ -520,7 +539,7 @@ class TurnManager:
 
         store = event_store or self.events
         if store is None:
-            raise ValueError("No EventStore provided for Codex turn.")
+            raise ValueError("No EventStore provided for agent turn.")
 
         message = params.get("message")
         if not isinstance(message, str) or not message.strip():
@@ -533,6 +552,11 @@ class TurnManager:
             raise ValueError(
                 "Workspace edits are disabled. Enable AGENT_ROOM_ALLOW_EDITS=true or pass --allow-edits."
             )
+
+        raw_agent = params.get("agent")
+        adapter = self.resolve_agent(raw_agent, room_default=room_default_agent)
+        agent_id = adapter.meta.id
+        agent_display = adapter.meta.display_name
 
         thread_id = validate_thread_id(params.get("thread_id"))
         model = validate_model(params.get("model"))
@@ -555,49 +579,50 @@ class TurnManager:
             raise ValueError("timeout_seconds must be a number.")
         timeout_seconds = max(MIN_TIMEOUT_SECONDS, min(MAX_TIMEOUT_SECONDS, int(raw_timeout)))
 
-        codex_bin = find_native_codex(self.codex_path)
+        binary_path = self.registry.find_binary(agent_id)
         ws_str = str(workspace)
+        slot_key = (room_id, agent_id)
 
         with self._lock:
             if is_cancelled_cb is not None and is_cancelled_cb():
                 raise TurnCancelledError("Request cancelled before registering active turn.")
 
-            # Tier 1: Same room_id strictly exclusive
-            running_same_room = self._active_by_room.get(room_id)
-            if running_same_room is not None and running_same_room.status == "running":
+            # Tier 1: Same (room_id, agent) strictly exclusive
+            running_same_slot = self._active_turns.get(slot_key)
+            if running_same_slot is not None and running_same_slot.status == "running":
                 raise RuntimeError(
-                    f"Room `{room_id}` already has a running Codex turn "
-                    f"({running_same_room.turn_id}, {running_same_room.elapsed_seconds()}s elapsed). "
-                    f"Use `agent_status` to monitor it, `agent_cancel` to stop it, or pass `new_room=true` to start a parallel room."
+                    f"Room `{room_id}` already has a running {agent_display} turn "
+                    f"({running_same_slot.turn_id}, {running_same_slot.elapsed_seconds()}s elapsed). "
+                    f"Use `agent_status` to monitor it, `agent_cancel` to stop it, call a different `agent`, "
+                    f"or pass `new_room=true` to start a parallel room."
                 )
 
-            # Tier 2: Same thread_id strictly exclusive across all rooms
+            # Tier 2: Same (agent, thread_id) strictly exclusive across all rooms
             if thread_id:
-                for active in self._active_by_room.values():
-                    if active.status == "running" and active.thread_id == thread_id:
+                for active in self._active_turns.values():
+                    if active.status == "running" and active.agent == agent_id and active.thread_id == thread_id:
                         raise RuntimeError(
-                            f"Codex thread `{thread_id}` is already running in room `{active.room_id}` ({active.turn_id}). "
-                            f"Wait for it to finish before resuming the same thread."
+                            f"{agent_display} thread `{thread_id}` is already running in room `{active.room_id}` "
+                            f"({active.turn_id}). Wait for it to finish before resuming the same thread."
                         )
 
-            # Tier 3: Same workspace with mode='work' strictly exclusive
+            # Tier 3: Same workspace with mode='work' strictly exclusive across ALL agents
             if mode == "work":
-                for active in self._active_by_room.values():
+                for active in self._active_turns.values():
                     if active.status == "running" and active.mode == "work" and active.workspace == ws_str:
                         raise RuntimeError(
-                            f"Workspace `{workspace}` already has a running `work` turn in room `{active.room_id}` "
-                            f"({active.turn_id}). Parallel `work` edits in the same directory are blocked to prevent file conflicts; "
+                            f"Workspace `{workspace}` already has a running `work` turn "
+                            f"({active.agent_display_name} in room `{active.room_id}`, {active.turn_id}). "
+                            f"Parallel `work` edits in the same directory are blocked to prevent file conflicts; "
                             f"use `mode='review'` or wait until it finishes."
                         )
 
             # Tier 4: Global concurrency ceiling
-            running_count = sum(1 for r in self._active_by_room.values() if r.status == "running")
-            if running_count >= self.max_concurrent:
-                running_desc = ", ".join(
-                    f"{r.room_id}({r.turn_id})" for r in self._active_by_room.values() if r.status == "running"
-                )
+            running_list = [r for r in self._active_turns.values() if r.status == "running"]
+            if len(running_list) >= self.max_concurrent:
+                running_desc = ", ".join(f"{r.room_id}/{r.agent}({r.turn_id})" for r in running_list)
                 raise RuntimeError(
-                    f"Reached max concurrent Codex turns ({self.max_concurrent}): {running_desc}. "
+                    f"Reached max concurrent agent turns ({self.max_concurrent}): {running_desc}. "
                     f"Wait for one to finish or cancel it via `agent_cancel`."
                 )
 
@@ -610,79 +635,130 @@ class TurnManager:
                 workspace=ws_str,
                 started_at=time.monotonic(),
                 timeout_seconds=timeout_seconds,
+                agent=agent_id,
+                agent_display_name=agent_display,
+                resume_command=adapter.format_resume_command(thread_id),
                 thread_id=thread_id,
                 model=model,
                 request_id=request_id,
             )
-            self._active_by_room[room_id] = record
+            self._active_turns[slot_key] = record
             self._history.append(record)
             self._by_id[turn_id] = record
-            while len(self._by_id) > 100:
+            while len(self._by_id) > 120:
                 oldest_key = next(iter(self._by_id))
                 if oldest_key != turn_id:
                     del self._by_id[oldest_key]
                 else:
                     break
 
-        # Clear any stale cancel request from before this turn started
-        self._consume_cancel_signal(record.room_id)
+        self._clear_stale_cancel_signals(record.room_id, record.agent)
         self._persist_live_state()
 
         worker = threading.Thread(
             target=self._run_turn,
-            args=(record, store, codex_bin, workspace, message, progress_cb, is_cancelled_cb, on_thread_started),
+            args=(record, adapter, store, binary_path, workspace, message, progress_cb, is_cancelled_cb, on_thread_started),
             daemon=True,
-            name=f"agent-turn-{record.room_id}-{record.turn_id}",
+            name=f"agent-turn-{record.room_id}-{record.agent}-{record.turn_id}",
         )
         worker.start()
         return record
 
-    def get_turn(self, turn_id: Optional[str] = None, room_id: Optional[str] = None) -> Optional[TurnRecord]:
+    def _normalize_optional_agent(self, raw_agent: Optional[str]) -> Optional[str]:
+        if raw_agent is None or not str(raw_agent).strip():
+            return None
+        return self.registry.normalize_id(str(raw_agent))
+
+    def get_turn(
+        self,
+        turn_id: Optional[str] = None,
+        room_id: Optional[str] = None,
+        agent: Optional[str] = None,
+    ) -> Optional[TurnRecord]:
+        agent_id = self._normalize_optional_agent(agent) if agent is not None else None
         with self._lock:
             if turn_id:
-                return self._by_id.get(turn_id)
-            if room_id:
-                active = self._active_by_room.get(room_id)
+                rec = self._by_id.get(turn_id)
+                if rec is not None and agent_id and rec.agent != agent_id:
+                    return None
+                return rec
+            if room_id and agent_id:
+                active = self._active_turns.get((room_id, agent_id))
                 if active is not None:
                     return active
+                for rec in reversed(self._history):
+                    if rec.room_id == room_id and rec.agent == agent_id:
+                        return rec
+                return None
+            if room_id:
+                running_in_room = [
+                    r for r in self._active_turns.values() if r.room_id == room_id and r.status == "running"
+                ]
+                if running_in_room:
+                    return running_in_room[-1]
                 for rec in reversed(self._history):
                     if rec.room_id == room_id:
                         return rec
                 return None
-            # No filter: return single active turn or most recent overall
-            running = [r for r in self._active_by_room.values() if r.status == "running"]
+            if agent_id:
+                running_agent = [
+                    r for r in self._active_turns.values() if r.agent == agent_id and r.status == "running"
+                ]
+                if running_agent:
+                    return running_agent[-1]
+                for rec in reversed(self._history):
+                    if rec.agent == agent_id:
+                        return rec
+                return None
+            running = [r for r in self._active_turns.values() if r.status == "running"]
             if running:
                 return running[-1]
             return self._history[-1] if self._history else None
 
-    def active_summary(self, room_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        with self._lock:
-            if room_id is not None:
-                rec = self._active_by_room.get(room_id)
-                return rec.to_summary(include_answer=False) if rec and rec.status == "running" else None
-            running = [r for r in self._active_by_room.values() if r.status == "running"]
-            return running[-1].to_summary(include_answer=False) if running else None
+    def active_summary(
+        self,
+        room_id: Optional[str] = None,
+        agent: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        items = self.active_summaries(room_id=room_id, agent=agent)
+        return items[-1] if items else None
 
-    def active_summaries(self) -> List[Dict[str, Any]]:
+    def active_summaries(
+        self,
+        room_id: Optional[str] = None,
+        agent: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        agent_id = self._normalize_optional_agent(agent) if agent is not None else None
         with self._lock:
-            return [
-                r.to_summary(include_answer=False)
-                for r in self._active_by_room.values()
-                if r.status == "running"
-            ]
+            out: List[Dict[str, Any]] = []
+            for r in self._active_turns.values():
+                if r.status != "running":
+                    continue
+                if room_id is not None and r.room_id != room_id:
+                    continue
+                if agent_id is not None and r.agent != agent_id:
+                    continue
+                out.append(r.to_summary(include_answer=False))
+            return out
 
     def is_room_running(self, room_id: str) -> bool:
         with self._lock:
-            rec = self._active_by_room.get(room_id)
-            return bool(rec and rec.status == "running")
+            return any(r.room_id == room_id and r.status == "running" for r in self._active_turns.values())
 
-    def recent_turns(self, limit: int = 8, room_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    def recent_turns(
+        self,
+        limit: int = 8,
+        room_id: Optional[str] = None,
+        agent: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        agent_id = self._normalize_optional_agent(agent) if agent is not None else None
         with self._lock:
+            items = list(self._history)
             if room_id is not None:
-                items = [r for r in self._history if r.room_id == room_id][-limit:]
-            else:
-                items = list(self._history)[-limit:]
-            return [r.to_summary(include_answer=False) for r in reversed(items)]
+                items = [r for r in items if r.room_id == room_id]
+            if agent_id is not None:
+                items = [r for r in items if r.agent == agent_id]
+            return [r.to_summary(include_answer=False) for r in reversed(items[-limit:])]
 
     def _terminate_record_process(self, record: TurnRecord, grace_seconds: float = 1.5) -> None:
         with self._lock:
@@ -694,27 +770,72 @@ class TurnManager:
             record.terminated = True
         terminate_process(proc, grace_seconds=grace_seconds)
 
+    def cancel_room(
+        self,
+        room_id: str,
+        *,
+        agent: Optional[str] = None,
+        reason: str = "在面板中手动取消",
+    ) -> List[TurnRecord]:
+        """Cancel all matching running turns in a room (used by UI panel / cross-process cancel)."""
+        agent_id = self._normalize_optional_agent(agent) if agent is not None else None
+        targets: List[TurnRecord] = []
+        with self._lock:
+            for rec in self._active_turns.values():
+                if rec.status != "running" or rec.room_id != room_id:
+                    continue
+                if agent_id is not None and rec.agent != agent_id:
+                    continue
+                rec.cancel_requested = True
+                rec.error = reason
+                rec.last_activity = reason
+                targets.append(rec)
+        for rec in targets:
+            self._terminate_record_process(rec)
+        return targets
+
     def cancel(
         self,
         turn_id: Optional[str] = None,
         room_id: Optional[str] = None,
+        agent: Optional[str] = None,
         reason: str = "用户请求中止",
     ) -> Optional[TurnRecord]:
+        agent_id = self._normalize_optional_agent(agent) if agent is not None else None
         target: Optional[TurnRecord] = None
         with self._lock:
-            candidates = [r for r in self._active_by_room.values() if r.status == "running"]
+            candidates = [r for r in self._active_turns.values() if r.status == "running"]
             if turn_id:
-                matches = [r for r in candidates if r.turn_id == turn_id]
+                matches = [r for r in candidates if r.turn_id == turn_id and (not agent_id or r.agent == agent_id)]
                 target = matches[0] if matches else None
-            elif room_id:
-                rec = self._active_by_room.get(room_id)
+            elif room_id and agent_id:
+                rec = self._active_turns.get((room_id, agent_id))
                 target = rec if (rec and rec.status == "running") else None
+            elif room_id:
+                room_matches = [r for r in candidates if r.room_id == room_id]
+                if len(room_matches) == 1:
+                    target = room_matches[0]
+                elif len(room_matches) > 1:
+                    desc = ", ".join(f"{r.agent} ({r.turn_id})" for r in room_matches)
+                    raise ValueError(
+                        f"Multiple agents are running in room `{room_id}` ({desc}). "
+                        f"Specify `agent` or `turn_id` to cancel a specific one."
+                    )
+            elif agent_id:
+                agent_matches = [r for r in candidates if r.agent == agent_id]
+                if len(agent_matches) == 1:
+                    target = agent_matches[0]
+                elif len(agent_matches) > 1:
+                    desc = ", ".join(f"{r.room_id} ({r.turn_id})" for r in agent_matches)
+                    raise ValueError(
+                        f"Multiple {agent_id} turns are running ({desc}). Specify `room_id` or `turn_id`."
+                    )
             elif len(candidates) == 1:
                 target = candidates[0]
             elif len(candidates) > 1:
-                desc = ", ".join(f"{r.room_id} ({r.turn_id})" for r in candidates)
+                desc = ", ".join(f"{r.room_id}/{r.agent} ({r.turn_id})" for r in candidates)
                 raise ValueError(
-                    f"Multiple Codex turns are running ({desc}). Specify `room_id` or `turn_id` to cancel one."
+                    f"Multiple agent turns are running ({desc}). Specify `room_id`, `agent`, or `turn_id` to cancel one."
                 )
 
             if target is None:
@@ -728,7 +849,7 @@ class TurnManager:
     def cancel_by_request_id(self, request_id: Any) -> Optional[TurnRecord]:
         target_turn_id: Optional[str] = None
         with self._lock:
-            for active in self._active_by_room.values():
+            for active in self._active_turns.values():
                 if active.status == "running" and active.request_id == request_id:
                     target_turn_id = active.turn_id
                     break
@@ -738,7 +859,7 @@ class TurnManager:
 
     def shutdown(self) -> None:
         with self._lock:
-            running = [r for r in self._active_by_room.values() if r.status == "running"]
+            running = [r for r in self._active_turns.values() if r.status == "running"]
             for rec in running:
                 rec.cancel_requested = True
                 rec.error = "MCP 服务器正在退出"
@@ -752,33 +873,35 @@ class TurnManager:
     def _run_turn(
         self,
         record: TurnRecord,
+        adapter: AgentAdapter,
         store: EventStore,
-        codex_bin: str,
+        binary_path: str,
         workspace: Path,
         message: str,
         progress_cb: Optional[Callable[[int, str], None]],
         is_cancelled_cb: Optional[Callable[[], bool]],
-        on_thread_started: Optional[Callable[[str, str], None]],
+        on_thread_started: Optional[Callable[..., None]],
     ) -> None:
-        sandbox = "workspace-write" if record.mode == "work" else "read-only"
-        cmd = [codex_bin, "-a", "never", "-s", sandbox]
-        if record.model:
-            cmd += ["-m", record.model]
-        cmd += ["exec"]
-        if record.thread_id:
-            cmd += ["resume", record.thread_id]
-        cmd += ["--json", "--skip-git-repo-check", "-"]
-
-        instruction = (
-            "Review the supplied material and relevant workspace files. Report findings with evidence."
-            if record.mode == "review"
-            else "Carry out the requested task in the workspace and verify your changes."
+        cmd = adapter.build_command(
+            binary_path,
+            mode=record.mode,
+            model=record.model,
+            thread_id=record.thread_id,
+            workspace=workspace,
         )
+        stdin_payload = adapter.build_stdin_payload(
+            message,
+            mode=record.mode,
+            thread_id=record.thread_id,
+        )
+        child_env = adapter.build_env(binary_path, mode=record.mode)
+        parser = adapter.create_parser(workspace)
+
         store.add(
             record.turn_id,
             "Antigravity",
             "消息",
-            f"交给 Codex · {record.mode} ({workspace.name})",
+            f"交给 {record.agent_display_name} · {record.mode} ({workspace.name})",
             message,
             status="running",
             meta={
@@ -786,6 +909,7 @@ class TurnManager:
                 "workspace_name": workspace.name,
                 "thread_id": record.thread_id,
                 "room_id": record.room_id,
+                "target_agent": record.agent,
             },
         )
 
@@ -828,9 +952,86 @@ class TurnManager:
                 if record.status != "running" or record.cancel_requested or record.timed_out:
                     break
                 emit_progress(
-                    f"Codex 运行中（{record.elapsed_seconds()}s）· {record.last_activity}",
+                    f"{record.agent_display_name} 运行中（{record.elapsed_seconds()}s）· {record.last_activity}",
                     update_activity=False,
                 )
+
+        def handle_event(uev: UnifiedEvent) -> None:
+            nonlocal turn_failed, last_error
+            if uev.kind == "thread_started" and uev.thread_id:
+                try:
+                    valid_tid = validate_thread_id(uev.thread_id)
+                except ValueError:
+                    valid_tid = uev.thread_id.strip()
+                if valid_tid and valid_tid != record.thread_id:
+                    record.thread_id = valid_tid
+                    record.resume_command = adapter.format_resume_command(valid_tid)
+                    _invoke_thread_callback(on_thread_started, record.room_id, valid_tid, record.agent)
+                    store.add(
+                        record.turn_id,
+                        "插件",
+                        "状态",
+                        f"已连接 {record.agent_display_name} 会话",
+                        f"thread_id: {valid_tid}\nworkspace: {workspace}",
+                        status="running",
+                        item_key=f"{record.turn_id}:{record.agent}:thread",
+                        meta={
+                            "thread_id": valid_tid,
+                            "workspace_name": workspace.name,
+                            "mode": record.mode,
+                            "agent": record.agent,
+                            "agent_display_name": record.agent_display_name,
+                        },
+                    )
+                    emit_progress(f"已连接会话 {valid_tid}")
+            elif uev.kind == "message":
+                text = (uev.text or "").strip()
+                if text:
+                    record.answers.append(uev.text)
+                    msg_meta = dict(uev.meta)
+                    msg_meta.update(
+                        {
+                            "thread_id": record.thread_id,
+                            "mode": record.mode,
+                            "workspace_name": workspace.name,
+                            "agent": record.agent,
+                            "agent_display_name": record.agent_display_name,
+                        }
+                    )
+                    store.add(
+                        record.turn_id,
+                        record.agent_display_name,
+                        "消息",
+                        "回复",
+                        uev.text,
+                        status="completed",
+                        meta=msg_meta,
+                    )
+                    emit_progress(f"已收到 {record.agent_display_name} 回复")
+            elif uev.kind in ("tool_started", "tool_updated", "tool_completed"):
+                self._record_unified_tool(
+                    record, store, workspace, uev, tool_throttle, tool_started_at, seen_tools, emit_progress
+                )
+            elif uev.kind == "turn_completed":
+                if isinstance(uev.usage, dict) and uev.usage:
+                    record.usage = uev.usage
+            elif uev.kind == "turn_failed":
+                turn_failed = uev.error or "turn.failed"
+            elif uev.kind == "warning":
+                msg = uev.error or uev.detail or "warning"
+                last_error = msg
+                store.add(
+                    record.turn_id,
+                    "插件",
+                    "状态",
+                    uev.title or f"{record.agent_display_name} 提示",
+                    msg,
+                    status="warning",
+                    item_key=f"{record.turn_id}:{record.agent}:transient_error" if uev.is_retry else None,
+                    meta={"agent": record.agent, "agent_display_name": record.agent_display_name},
+                )
+                if uev.is_retry:
+                    emit_progress(msg)
 
         process: Optional[subprocess.Popen] = None
         try:
@@ -838,11 +1039,19 @@ class TurnManager:
                 record.cancel_requested = True
                 record.status = "cancelled"
                 record.error = record.error or "启动前已取消"
-                store.add(record.turn_id, "插件", "状态", "本轮已取消", record.error, status="cancelled")
+                store.add(
+                    record.turn_id,
+                    "插件",
+                    "状态",
+                    "本轮已取消",
+                    record.error,
+                    status="cancelled",
+                    meta={"agent": record.agent, "agent_display_name": record.agent_display_name},
+                )
                 return
 
             with tempfile.TemporaryFile() as prompt_file, tempfile.TemporaryFile() as diag_file:
-                prompt_file.write((instruction + "\n\n" + message).encode("utf-8"))
+                prompt_file.write(stdin_payload.encode("utf-8"))
                 prompt_file.seek(0)
 
                 popen_kwargs: Dict[str, Any] = dict(
@@ -850,7 +1059,7 @@ class TurnManager:
                     stdout=subprocess.PIPE,
                     stderr=diag_file,
                     cwd=str(workspace),
-                    env=build_child_env(codex_bin),
+                    env=child_env,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
@@ -875,7 +1084,7 @@ class TurnManager:
                     hb_thread = threading.Thread(target=heartbeat, daemon=True)
                     hb_thread.start()
 
-                emit_progress(f"已启动 Codex ({record.mode})")
+                emit_progress(f"已启动 {record.agent_display_name} ({record.mode})")
 
                 line_queue: "queue.Queue[Optional[str]]" = queue.Queue()
 
@@ -893,14 +1102,14 @@ class TurnManager:
                     target=_stdout_reader,
                     args=(process.stdout,),
                     daemon=True,
-                    name=f"agent-stdout-{record.room_id}-{record.turn_id}",
+                    name=f"agent-stdout-{record.room_id}-{record.agent}-{record.turn_id}",
                 )
                 reader.start()
 
                 while True:
                     if record.cancel_requested or record.timed_out:
                         break
-                    ext_reason = self._consume_cancel_signal(record.room_id)
+                    ext_reason = self._poll_cancel_signal(record)
                     if ext_reason is not None:
                         with self._lock:
                             record.cancel_requested = True
@@ -916,85 +1125,12 @@ class TurnManager:
                         continue
                     if line is None:
                         break
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(event, dict):
-                        continue
+                    for uev in parser.feed_line(line):
+                        handle_event(uev)
 
-                    event_type = event.get("type") or ""
-                    if event_type == "thread.started":
-                        raw_tid = event.get("thread_id")
-                        if isinstance(raw_tid, str) and raw_tid.strip():
-                            try:
-                                record.thread_id = validate_thread_id(raw_tid)
-                            except ValueError:
-                                record.thread_id = raw_tid.strip()
-                            if on_thread_started is not None and record.thread_id:
-                                try:
-                                    on_thread_started(record.room_id, record.thread_id)
-                                except Exception:
-                                    pass
-                            store.add(
-                                record.turn_id,
-                                "插件",
-                                "状态",
-                                "已连接 Codex 会话",
-                                f"thread_id: {record.thread_id}\nworkspace: {workspace}",
-                                status="running",
-                                item_key=f"{record.turn_id}:thread",
-                                meta={"thread_id": record.thread_id, "workspace_name": workspace.name, "mode": record.mode},
-                            )
-                            emit_progress(f"已连接会话 {record.thread_id}")
-
-                    item = event.get("item")
-                    if isinstance(item, dict):
-                        item_type = item.get("type")
-                        if event_type == "item.completed" and item_type == "agent_message":
-                            text = item.get("text")
-                            if isinstance(text, str) and text.strip():
-                                record.answers.append(text)
-                                store.add(
-                                    record.turn_id,
-                                    "Codex",
-                                    "消息",
-                                    "回复",
-                                    text,
-                                    status="completed",
-                                    meta={
-                                        "thread_id": record.thread_id,
-                                        "mode": record.mode,
-                                        "workspace_name": workspace.name,
-                                    },
-                                )
-                                emit_progress("已收到 Codex 回复")
-                        elif event_type in ("item.started", "item.updated", "item.completed"):
-                            self._record_tool(
-                                record, store, workspace, event_type, item, tool_throttle, tool_started_at, seen_tools, emit_progress
-                            )
-
-                    if event_type == "turn.completed":
-                        usage = event.get("usage")
-                        if isinstance(usage, dict):
-                            record.usage = usage
-                    elif event_type == "turn.failed":
-                        turn_failed = _extract_error_message(event, "turn.failed")
-                    elif event_type == "error":
-                        msg = _extract_error_message(event, "error")
-                        last_error = msg
-                        is_retry = "reconnect" in msg.lower() or "retry" in msg.lower()
-                        store.add(
-                            record.turn_id,
-                            "插件",
-                            "状态",
-                            "Codex 自动重连中" if is_retry else "Codex 错误事件",
-                            msg,
-                            status="warning",
-                            item_key=f"{record.turn_id}:transient_error" if is_retry else None,
-                        )
-                        if is_retry:
-                            emit_progress(msg)
+                if not record.cancel_requested and not record.timed_out:
+                    for uev in parser.finish():
+                        handle_event(uev)
 
                 if record.cancel_requested or record.timed_out:
                     self._terminate_record_process(record)
@@ -1012,6 +1148,13 @@ class TurnManager:
                 diag_file.seek(max(0, size - 3000))
                 stderr_tail = diag_file.read().decode("utf-8", "replace").strip()
 
+            base_status_meta = {
+                "elapsed_seconds": record.elapsed_seconds(),
+                "thread_id": record.thread_id,
+                "agent": record.agent,
+                "agent_display_name": record.agent_display_name,
+            }
+            thread_ok = bool(record.thread_id) if adapter.requires_thread_id_for_success else True
             if record.cancel_requested:
                 record.status = "cancelled"
                 record.error = record.error or "已取消"
@@ -1022,7 +1165,7 @@ class TurnManager:
                     "本轮已取消",
                     record.error,
                     status="cancelled",
-                    meta={"elapsed_seconds": record.elapsed_seconds(), "thread_id": record.thread_id},
+                    meta=base_status_meta,
                 )
             elif record.timed_out:
                 record.status = "timed_out"
@@ -1033,11 +1176,14 @@ class TurnManager:
                     "本轮超时",
                     record.error,
                     status="failed",
-                    meta={"elapsed_seconds": record.elapsed_seconds(), "thread_id": record.thread_id},
+                    meta=base_status_meta,
                 )
-            elif returncode == 0 and not turn_failed and record.thread_id and record.answers:
+            elif returncode == 0 and not turn_failed and thread_ok and record.answers:
                 record.status = "completed"
                 usage_text = json.dumps(record.usage, ensure_ascii=False) if record.usage else ""
+                done_meta = dict(base_status_meta)
+                done_meta["usage"] = record.usage
+                done_meta["changed_files"] = record.changed_files[:20]
                 store.add(
                     record.turn_id,
                     "插件",
@@ -1045,12 +1191,7 @@ class TurnManager:
                     f"本轮完成 · {record.elapsed_seconds()}s",
                     usage_text,
                     status="completed",
-                    meta={
-                        "elapsed_seconds": record.elapsed_seconds(),
-                        "thread_id": record.thread_id,
-                        "usage": record.usage,
-                        "changed_files": record.changed_files[:20],
-                    },
+                    meta=done_meta,
                 )
             else:
                 record.status = "failed"
@@ -1062,14 +1203,22 @@ class TurnManager:
                     "本轮失败",
                     record.error,
                     status="failed",
-                    meta={"elapsed_seconds": record.elapsed_seconds(), "thread_id": record.thread_id},
+                    meta=base_status_meta,
                 )
         except Exception as exc:
             if process is not None:
                 terminate_process(process)
             record.status = "cancelled" if record.cancel_requested else "failed"
             record.error = str(exc)
-            store.add(record.turn_id, "插件", "状态", "本轮异常终止", record.error, status="failed")
+            store.add(
+                record.turn_id,
+                "插件",
+                "状态",
+                "本轮异常终止",
+                record.error,
+                status="failed",
+                meta={"agent": record.agent, "agent_display_name": record.agent_display_name},
+            )
         finally:
             stop_heartbeat.set()
             if watchdog is not None:
@@ -1085,104 +1234,65 @@ class TurnManager:
             with self._lock:
                 record.finished_at = time.monotonic()
                 record.process = None
-                if self._active_by_room.get(record.room_id) is record:
-                    del self._active_by_room[record.room_id]
+                slot_key = (record.room_id, record.agent)
+                if self._active_turns.get(slot_key) is record:
+                    del self._active_turns[slot_key]
             self._persist_live_state()
             record.done_event.set()
 
-    def _record_tool(
+    def _record_unified_tool(
         self,
         record: TurnRecord,
         store: EventStore,
         workspace: Path,
-        event_type: str,
-        item: Dict[str, Any],
+        uev: UnifiedEvent,
         throttle: Dict[str, float],
         started_at_map: Dict[str, float],
         seen_tools: set,
         emit_progress: Callable[[str], None],
     ) -> None:
-        kind = item.get("type")
-        if kind not in TOOL_FIELDS:
-            return
-
-        item_id = str(item.get("id") or f"{kind}-{record.tool_count}")
-        item_key = f"{record.turn_id}:tool:{item_id}"
+        raw_key = uev.item_key or f"{uev.tool_kind or 'tool'}-{record.tool_count}"
+        item_key = f"{record.turn_id}:{record.agent}:tool:{raw_key}"
 
         now = time.monotonic()
         if item_key not in seen_tools:
             seen_tools.add(item_key)
             started_at_map[item_key] = now
             record.tool_count += 1
-        if event_type == "item.updated":
+
+        if uev.kind == "tool_updated":
             prev = throttle.get(item_key, 0.0)
             if now - prev < 0.5:
                 return
             throttle[item_key] = now
-        elif event_type == "item.started":
+        elif uev.kind == "tool_started":
             throttle[item_key] = now
 
-        if kind == "file_change" and event_type == "item.completed":
-            changes = item.get("changes")
-            if isinstance(changes, list):
-                for entry in changes:
-                    if isinstance(entry, dict):
-                        fpath = entry.get("path")
-                        if isinstance(fpath, str) and fpath and fpath not in record.changed_files:
-                            record.changed_files.append(fpath)
+        if uev.changed_files:
+            for fpath in uev.changed_files:
+                if isinstance(fpath, str) and fpath and fpath not in record.changed_files:
+                    record.changed_files.append(fpath)
 
-        phase_map = {"item.started": "运行中", "item.updated": "运行中", "item.completed": "完成"}
-        phase = phase_map[event_type]
-        status = "running" if event_type != "item.completed" else "completed"
-        exit_code = item.get("exit_code") if isinstance(item.get("exit_code"), int) else None
-        if event_type == "item.completed":
-            if item.get("error") or (exit_code is not None and exit_code != 0):
-                phase = "失败"
-                status = "failed"
-
-        meta: Dict[str, Any] = {"tool_kind": kind, "cwd": workspace.name}
-        if event_type == "item.completed" and item_key in started_at_map:
+        meta: Dict[str, Any] = dict(uev.meta)
+        meta.setdefault("tool_kind", uev.tool_kind or "mcp_tool_call")
+        meta.setdefault("cwd", workspace.name)
+        meta["agent"] = record.agent
+        meta["agent_display_name"] = record.agent_display_name
+        if uev.kind == "tool_completed" and "duration_seconds" not in meta and item_key in started_at_map:
             meta["duration_seconds"] = round(max(0.0, now - started_at_map[item_key]), 1)
-        summary_label = ""
-        if kind == "command_execution" and isinstance(item.get("command"), str):
-            clean_cmd = _format_cmd_summary(item["command"])
-            summary_label = " · " + clean_cmd[:80]
-            meta["command"] = clean_cmd[:400]
-            meta["summary"] = f"Ran {clean_cmd[:72]}"
-            if exit_code is not None:
-                meta["exit_code"] = exit_code
-            if isinstance(item.get("aggregated_output"), str):
-                meta["output_preview"] = item["aggregated_output"][:400]
-        elif kind == "mcp_tool_call" and item.get("tool"):
-            srv = str(item.get("server") or "")
-            tname = str(item.get("tool") or "")
-            summary_label = f" · {srv}/{tname}" if srv else f" · {tname}"
-            meta["summary"] = f"Called {srv}/{tname}" if srv else f"Called {tname}"
-        elif kind == "web_search" and isinstance(item.get("query"), str):
-            q = item["query"][:80]
-            summary_label = " · " + q
-            meta["summary"] = f"Searched {q}"
-        elif kind == "file_change" and isinstance(item.get("changes"), list):
-            paths = [
-                str(e.get("path"))
-                for e in item["changes"]
-                if isinstance(e, dict) and e.get("path")
-            ]
-            summary_label = f" · {len(item['changes'])} 个文件"
-            meta["summary"] = f"Edited {', '.join(paths[:3])}" if paths else f"Edited {len(item['changes'])} files"
-            meta["paths"] = paths[:12]
 
-        details = {name: item[name] for name in TOOL_FIELDS[kind] if name in item}
-        title = f"{phase} · {kind}{summary_label}"
+        status = uev.status or ("running" if uev.kind != "tool_completed" else "completed")
+        title = uev.title or f"{'运行中' if status == 'running' else '完成'} · {meta['tool_kind']}"
+
         store.add(
             record.turn_id,
-            "Codex",
+            record.agent_display_name,
             "工具",
             title,
-            json.dumps(details, ensure_ascii=False, indent=2),
+            uev.detail,
             status=status,
             item_key=item_key,
             meta=meta,
         )
-        if event_type in ("item.started", "item.completed"):
+        if uev.kind in ("tool_started", "tool_completed"):
             emit_progress(title)

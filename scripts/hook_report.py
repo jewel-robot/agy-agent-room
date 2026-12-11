@@ -26,6 +26,7 @@ from src.rooms import lookup_active_room_for_conversation
 
 OWN_TOOL_SUFFIXES = (
     "agent_turn",
+    "agent_providers",
     "agent_status",
     "agent_cancel",
     "agent_rooms",

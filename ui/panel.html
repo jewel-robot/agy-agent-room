@@ -216,8 +216,8 @@ html, body {
   margin-bottom: 14px;
 }
 .empty-av {
-  width: 38px;
-  height: 38px;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
   background: var(--av-surface);
   border: 2px solid var(--bg-page);
@@ -225,9 +225,12 @@ html, body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  position: relative;
 }
-.empty-av.cx {
-  margin-left: -10px;
+.empty-av + .empty-av {
+  margin-left: -9px;
+}
+.empty-av.agent-mono {
   color: var(--agent-ink);
 }
 .empty-room h2 {
@@ -273,6 +276,7 @@ html, body {
   background: var(--av-surface);
   border: 1px solid var(--line);
 }
+.bot-avatar.agent-mono,
 .bot-avatar.cx { color: var(--agent-ink); }
 .bot-name {
   font-size: 13.5px;
@@ -560,14 +564,34 @@ details[open] > summary > .chev {
 </style>
 </head>
 <body>
-<!-- Shared official Antigravity brand gradient -->
+<!-- Shared official brand gradients (Antigravity multi-color glow + Codex luminous blue-indigo) -->
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <defs>
-    <linearGradient id="agBrandGrad" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#4285F4"/>
-      <stop offset="40%" stop-color="#34A853"/>
-      <stop offset="72%" stop-color="#FBBC05"/>
-      <stop offset="100%" stop-color="#EA4335"/>
+    <linearGradient id="agBaseBlue" x1="12" y1="3" x2="12" y2="21" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6E9AF5"/>
+      <stop offset="55%" stop-color="#5E8DF0"/>
+      <stop offset="100%" stop-color="#5B8BFA"/>
+    </linearGradient>
+    <radialGradient id="agGlowGreen" cx="8.8" cy="7.6" r="5.6" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34A853" stop-opacity="0.92"/>
+      <stop offset="55%" stop-color="#5BB974" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#34A853" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agGlowYellow" cx="11.4" cy="4.0" r="5.4" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBC05" stop-opacity="0.96"/>
+      <stop offset="55%" stop-color="#F6B73C" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#FBBC05" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agGlowRed" cx="14.2" cy="5.8" r="5.4" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EA4335" stop-opacity="0.92"/>
+      <stop offset="55%" stop-color="#E57368" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#EA4335" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="codexBrandGrad" x1="12" y1="0" x2="12" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A9A6FB"/>
+      <stop offset="35%" stop-color="#899CFA"/>
+      <stop offset="72%" stop-color="#5E69F9"/>
+      <stop offset="100%" stop-color="#4B4FF9"/>
     </linearGradient>
   </defs>
 </svg>
@@ -578,11 +602,8 @@ details[open] > summary > .chev {
   </nav>
   <main id="stream" class="stream" aria-live="polite"></main>
   <div id="emptyRoom" class="empty-room">
-    <div class="empty-icons" aria-hidden="true">
-      <span id="emptyAgAv" class="empty-av ag"></span>
-      <span id="emptyCxAv" class="empty-av cx"></span>
-    </div>
-    <h2>Antigravity &amp; Codex</h2>
+    <div id="emptyIcons" class="empty-icons" aria-hidden="true"></div>
+    <h2>Agent Room</h2>
     <p>发起协作后，对话会显示在这里</p>
   </div>
 
@@ -593,6 +614,128 @@ details[open] > summary > .chev {
 </div>
 
 <script>
+// ---- Official 24x24 Brand Icon Registry (guarded by icon coverage tests) ----
+const ANTIGRAVITY_ARCH_D =
+  'M19.94 20.59c1.09.82 2.73.27 1.23-1.23C16.67 15 17.62 3 12.03 3S7.39 15 2.89 19.36c-1.64 1.64.14 2.05 1.23 1.23c4.23-2.86 3.95-7.91 7.91-7.91s3.68 5.05 7.91 7.91';
+
+const AGENT_ICONS = {
+  antigravity: {
+    d: ANTIGRAVITY_ARCH_D,
+    fill: 'url(#agBaseBlue)',
+    layers: [
+      { d: ANTIGRAVITY_ARCH_D, fill: 'url(#agBaseBlue)' },
+      { d: ANTIGRAVITY_ARCH_D, fill: 'url(#agGlowGreen)' },
+      { d: ANTIGRAVITY_ARCH_D, fill: 'url(#agGlowYellow)' },
+      { d: ANTIGRAVITY_ARCH_D, fill: 'url(#agGlowRed)' },
+    ],
+    mono: false,
+  },
+  codex: {
+    d: 'M8.086.457a6.105 6.105 0 013.046-.415c1.333.153 2.521.72 3.564 1.7a.117.117 0 00.107.029c1.408-.346 2.762-.224 4.061.366l.063.03.154.076c1.357.703 2.33 1.77 2.918 3.198.278.679.418 1.388.421 2.126a5.655 5.655 0 01-.18 1.631.167.167 0 00.04.155 5.982 5.982 0 011.578 2.891c.385 1.901-.01 3.615-1.183 5.14l-.182.22a6.063 6.063 0 01-2.934 1.851.162.162 0 00-.108.102c-.255.736-.511 1.364-.987 1.992-1.199 1.582-2.962 2.462-4.948 2.451-1.583-.008-2.986-.587-4.21-1.736a.145.145 0 00-.14-.032c-.518.167-1.04.191-1.604.185a5.924 5.924 0 01-2.595-.622 6.058 6.058 0 01-2.146-1.781c-.203-.269-.404-.522-.551-.821a7.74 7.74 0 01-.495-1.283 6.11 6.11 0 01-.017-3.064.166.166 0 00.008-.074.115.115 0 00-.037-.064 5.958 5.958 0 01-1.38-2.202 5.196 5.196 0 01-.333-1.589 6.915 6.915 0 01.188-2.132c.45-1.484 1.309-2.648 2.577-3.493.282-.188.55-.334.802-.438.286-.12.573-.22.861-.304a.129.129 0 00.087-.087A6.016 6.016 0 015.635 2.31C6.315 1.464 7.132.846 8.086.457zm-.804 7.85a.848.848 0 00-1.473.842l1.694 2.965-1.688 2.848a.849.849 0 001.46.864l1.94-3.272a.849.849 0 00.007-.854l-1.94-3.393zm5.446 6.24a.849.849 0 000 1.695h4.848a.849.849 0 000-1.696h-4.848z',
+    fill: 'url(#codexBrandGrad)',
+    fillRule: 'evenodd',
+    mono: false,
+  },
+  claude: {
+    d: 'M20.998 10.949H24v3.102h-3v3.028h-1.487V20H18v-2.921h-1.487V20H15v-2.921H9V20H7.488v-2.921H6V20H4.487v-2.921H3V14.05H0V10.95h3V5h17.998v5.949zM6 10.949h1.488V8.102H6v2.847zm10.51 0H18V8.102h-1.49v2.847z',
+    fill: '#D97757',
+    fillRule: 'evenodd',
+    mono: false,
+  },
+  opencode: {
+    d: 'M16 6H8v12h8V6zm4 16H4V2h16v20z',
+    fill: 'currentColor',
+    fillRule: 'evenodd',
+    layers: [
+      { d: 'M16 12H8v6h8v-6z', fill: 'currentColor', opacity: '0.24' },
+      { d: 'M16 6H8v12h8V6zm4 16H4V2h16v20z', fill: 'currentColor', fillRule: 'evenodd' },
+    ],
+    mono: true,
+  },
+  pi: {
+    d: 'M4 6.5h16v2.2h-2.5v8.8c0 .9.4 1.3 1.1 1.3.4 0 .8-.1 1.2-.3l.5 1.9c-.7.4-1.5.6-2.4.6-2 0-3-1.1-3-3.2V8.7H10.5v10.8H8V8.7H4V6.5z',
+    fill: 'currentColor',
+    mono: true,
+  },
+  default: {
+    d: 'M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5v-13zm2 0v13h12v-13H6zm2.2 3.3 3.4 3.2-3.4 3.2 1.3 1.4 4.8-4.6-4.8-4.6-1.3 1.4zm5.3 6.2h3.5v1.8h-3.5V15z',
+    fill: 'currentColor',
+    fillRule: 'evenodd',
+    mono: true,
+  },
+};
+
+const AGENT_ICON_ALIASES = {
+  antigravity: 'antigravity',
+  codex: 'codex',
+  'openai-codex': 'codex',
+  'codex-cli': 'codex',
+  claude: 'claude',
+  'claude code': 'claude',
+  'claude-code': 'claude',
+  claude_code: 'claude',
+  cc: 'claude',
+  opencode: 'opencode',
+  'open-code': 'opencode',
+  oc: 'opencode',
+  pi: 'pi',
+  'pi-coding-agent': 'pi',
+  'pi-agent': 'pi',
+};
+
+function resolveAgentIconId(actor, meta) {
+  const fromMeta = meta && typeof meta.agent === 'string' ? meta.agent.trim().toLowerCase() : '';
+  if (fromMeta) {
+    if (AGENT_ICONS[fromMeta]) return fromMeta;
+    if (AGENT_ICON_ALIASES[fromMeta]) return AGENT_ICON_ALIASES[fromMeta];
+  }
+  const fromActor = typeof actor === 'string' ? actor.trim().toLowerCase() : '';
+  if (fromActor) {
+    if (AGENT_ICONS[fromActor]) return fromActor;
+    if (AGENT_ICON_ALIASES[fromActor]) return AGENT_ICON_ALIASES[fromActor];
+  }
+  return 'default';
+}
+
+function formatDuration(sec) {
+  if (typeof sec !== 'number' || isNaN(sec) || sec < 0) return '';
+  if (sec < 60) return `${Math.round(sec)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return s ? `${m}m ${s}s` : `${m}m`;
+}
+
+function formatLiveBarSummary(activeTurns, activeTurn) {
+  const list = Array.isArray(activeTurns) && activeTurns.length > 0
+    ? activeTurns
+    : (activeTurn ? [activeTurn] : []);
+  if (list.length === 0) return null;
+  if (list.length === 1) {
+    const t = list[0];
+    const name = t.agent_display_name || t.agent || 'Agent';
+    const dur = formatDuration(t.elapsed_seconds);
+    return {
+      label: dur ? `${name} 运行中 (${dur})` : `${name} 运行中`,
+      detail: t.last_activity || '',
+    };
+  }
+  const names = [];
+  let maxElapsed = 0;
+  for (const t of list) {
+    const n = t.agent_display_name || t.agent || 'Agent';
+    if (!names.includes(n)) names.push(n);
+    if (typeof t.elapsed_seconds === 'number' && t.elapsed_seconds > maxElapsed) {
+      maxElapsed = t.elapsed_seconds;
+    }
+  }
+  const latest = list[list.length - 1];
+  const dur = formatDuration(maxElapsed);
+  return {
+    label: dur ? `${names.join('、')} 运行中 (${dur})` : `${names.join('、')} 运行中`,
+    detail: (latest && latest.last_activity) || '',
+  };
+}
+
 // ---- Pure testable helpers (snapshot state machine + Markdown parser + tool categorization) ----
 function decideSnapshotUpdate(current, snap) {
   if (!snap || typeof snap !== 'object') return { accept: false, reason: 'invalid' };
@@ -717,7 +860,7 @@ function isNoiseToolEvent(rec) {
   for (const n of noiseNames) {
     if (title.includes('· ' + n)) return true;
   }
-  if (title.includes('call_mcp_tool') && (detail.includes('agent-room') || detail.includes('agent_turn') || detail.includes('agent_status') || detail.includes('agent_panel') || detail.includes('agent_cancel'))) {
+  if (title.includes('call_mcp_tool') && (detail.includes('agent-room') || detail.includes('agent_turn') || detail.includes('agent_providers') || detail.includes('agent_status') || detail.includes('agent_panel') || detail.includes('agent_cancel'))) {
     return true;
   }
   if (title.includes('read_file') && (title.includes('/mcp/agent-room') || detail.includes('/mcp/agent-room') || title.includes('/plugins/agent-room/skills/'))) {
@@ -1036,34 +1179,53 @@ function parseMarkdownBlocks(text) {
     }
   }
 
-  // Official 24x24 brand paths
-  const ANTIGRAVITY_PATH =
-    'M19.94 20.59c1.09.82 2.73.27 1.23-1.23C16.67 15 17.62 3 12.03 3S7.39 15 2.89 19.36c-1.64 1.64.14 2.05 1.23 1.23c4.23-2.86 3.95-7.91 7.91-7.91s3.68 5.05 7.91 7.91';
-  const CODEX_PATH =
-    'M8.086.457a6.105 6.105 0 013.046-.415c1.333.153 2.521.72 3.564 1.7a.117.117 0 00.107.029c1.408-.346 2.762-.224 4.061.366l.063.03.154.076c1.357.703 2.33 1.77 2.918 3.198.278.679.418 1.388.421 2.126a5.655 5.655 0 01-.18 1.631.167.167 0 00.04.155 5.982 5.982 0 011.578 2.891c.385 1.901-.01 3.615-1.183 5.14l-.182.22a6.063 6.063 0 01-2.934 1.851.162.162 0 00-.108.102c-.255.736-.511 1.364-.987 1.992-1.199 1.582-2.962 2.462-4.948 2.451-1.583-.008-2.986-.587-4.21-1.736a.145.145 0 00-.14-.032c-.518.167-1.04.191-1.604.185a5.924 5.924 0 01-2.595-.622 6.058 6.058 0 01-2.146-1.781c-.203-.269-.404-.522-.551-.821a7.74 7.74 0 01-.495-1.283 6.11 6.11 0 01-.017-3.064.166.166 0 00.008-.074.115.115 0 00-.037-.064 5.958 5.958 0 01-1.38-2.202 5.196 5.196 0 01-.333-1.589 6.915 6.915 0 01.188-2.132c.45-1.484 1.309-2.648 2.577-3.493.282-.188.55-.334.802-.438.286-.12.573-.22.861-.304a.129.129 0 00.087-.087A6.016 6.016 0 015.635 2.31C6.315 1.464 7.132.846 8.086.457zm-.804 7.85a.848.848 0 00-1.473.842l1.694 2.965-1.688 2.848a.849.849 0 001.46.864l1.94-3.272a.849.849 0 00.007-.854l-1.94-3.393zm5.446 6.24a.849.849 0 000 1.695h4.848a.849.849 0 000-1.696h-4.848z';
-
-  function makeBrandIcon(who, size) {
+  function makeBrandIcon(whoOrIconId, size) {
+    const iconId = AGENT_ICONS[whoOrIconId] ? whoOrIconId : resolveAgentIconId(whoOrIconId, null);
+    const spec = AGENT_ICONS[iconId] || AGENT_ICONS.default;
     const ns = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(ns, 'svg');
     svg.setAttribute('viewBox', '0 0 24 24');
     svg.setAttribute('width', String(size || 16));
     svg.setAttribute('height', String(size || 16));
-    const path = document.createElementNS(ns, 'path');
-    if (who === 'Codex') {
-      svg.setAttribute('fill', 'currentColor');
-      svg.setAttribute('fill-rule', 'evenodd');
-      path.setAttribute('clip-rule', 'evenodd');
-      path.setAttribute('d', CODEX_PATH);
-    } else {
-      path.setAttribute('fill', 'url(#agBrandGrad)');
-      path.setAttribute('d', ANTIGRAVITY_PATH);
+    const layers = Array.isArray(spec.layers) && spec.layers.length > 0
+      ? spec.layers
+      : [{ d: spec.d, fill: spec.fill, fillRule: spec.fillRule }];
+    for (const layer of layers) {
+      const path = document.createElementNS(ns, 'path');
+      path.setAttribute('d', layer.d);
+      path.setAttribute('fill', layer.fill || 'currentColor');
+      if (layer.fillRule) {
+        path.setAttribute('fill-rule', layer.fillRule);
+        path.setAttribute('clip-rule', layer.fillRule);
+      }
+      if (layer.opacity) {
+        path.setAttribute('opacity', String(layer.opacity));
+      }
+      svg.appendChild(path);
     }
-    svg.appendChild(path);
     return svg;
   }
 
-  byId('emptyAgAv').appendChild(makeBrandIcon('Antigravity', 20));
-  byId('emptyCxAv').appendChild(makeBrandIcon('Codex', 20));
+  let currentEmptySig = '';
+  function renderEmptyIcons(primaryAgentId) {
+    const base = ['antigravity', 'claude', 'codex', 'opencode'];
+    const extra = primaryAgentId && AGENT_ICONS[primaryAgentId] && !base.includes(primaryAgentId) ? [primaryAgentId] : [];
+    const list = base.concat(extra);
+    const sig = list.join(',');
+    if (sig === currentEmptySig) return;
+    currentEmptySig = sig;
+    const wrap = byId('emptyIcons');
+    if (!wrap) return;
+    wrap.replaceChildren();
+    for (const iconId of list) {
+      const spec = AGENT_ICONS[iconId] || AGENT_ICONS.default;
+      const circle = document.createElement('span');
+      circle.className = 'empty-av ' + (spec.mono ? 'agent-mono' : 'agent-color');
+      circle.appendChild(makeBrandIcon(iconId, 18));
+      wrap.appendChild(circle);
+    }
+  }
+  renderEmptyIcons(null);
 
   const urlParams = new URLSearchParams(location.search);
   function getActiveConvId() {
@@ -1085,7 +1247,9 @@ function parseMarkdownBlocks(text) {
     rev: 0,
     total: 0,
     records: new Map(),
+    defaultAgent: null,
     activeTurn: null,
+    activeTurns: [],
     recentTurns: [],
     latestThreadId: null,
     pollTimer: null,
@@ -1138,14 +1302,6 @@ function parseMarkdownBlocks(text) {
       const d = new Date(iso);
       return isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
     } catch { return ''; }
-  }
-
-  function formatDuration(sec) {
-    if (typeof sec !== 'number' || isNaN(sec) || sec < 0) return '';
-    if (sec < 60) return `${Math.round(sec)}s`;
-    const m = Math.floor(sec / 60);
-    const s = Math.round(sec % 60);
-    return s ? `${m}m ${s}s` : `${m}m`;
   }
 
   // ---- Safe DOM Markdown Renderer ----
@@ -1348,13 +1504,14 @@ function parseMarkdownBlocks(text) {
     }
   }
 
-  function createWorkGroup(turn, actor, showActorHeader, firstTimeIso) {
+  function createWorkGroup(turn, actor, showActorHeader, firstTimeIso, meta) {
     const wrap = el('section', null, 'work-group' + (showActorHeader ? ' has-head' : ''));
     if (showActorHeader) {
-      const isCodex = actor === 'Codex';
+      const iconId = resolveAgentIconId(actor, meta);
+      const spec = AGENT_ICONS[iconId] || AGENT_ICONS.default;
       const head = el('div', null, 'work-actor-head');
-      const av = el('div', null, 'bot-avatar ' + (isCodex ? 'cx' : 'ag'));
-      av.appendChild(makeBrandIcon(isCodex ? 'Codex' : 'Antigravity', 14));
+      const av = el('div', null, 'bot-avatar ' + (spec.mono ? 'agent-mono' : 'agent-color'));
+      av.appendChild(makeBrandIcon(iconId, 14));
       head.append(av, el('span', actor, 'bot-name'), el('time', formatTime(firstTimeIso), 'msg-time'));
       wrap.appendChild(head);
     }
@@ -1454,12 +1611,14 @@ function parseMarkdownBlocks(text) {
 
   // ---- Full-width Borderless Bot Message Renderer ----
   function createChatMessage(rec, showHeader) {
-    const isCodex = rec.actor === 'Codex';
-    const wrap = el('article', null, 'chat-msg ' + (isCodex ? 'cx' : 'ag') + (showHeader ? ' has-head' : ' cont'));
+    const iconId = resolveAgentIconId(rec.actor, rec.meta);
+    const isAntigravity = iconId === 'antigravity';
+    const spec = AGENT_ICONS[iconId] || AGENT_ICONS.default;
+    const wrap = el('article', null, 'chat-msg ' + (isAntigravity ? 'ag' : 'ext') + (showHeader ? ' has-head' : ' cont'));
     let timeEl = null;
     if (showHeader) {
-      const av = el('div', null, 'bot-avatar ' + (isCodex ? 'cx' : 'ag'));
-      av.appendChild(makeBrandIcon(isCodex ? 'Codex' : 'Antigravity', 14));
+      const av = el('div', null, 'bot-avatar ' + (spec.mono ? 'agent-mono' : 'agent-color'));
+      av.appendChild(makeBrandIcon(iconId, 14));
       const head = el('div', null, 'msg-head');
       const nameEl = el('span', rec.actor, 'bot-name');
       timeEl = el('time', '', 'msg-time');
@@ -1486,7 +1645,7 @@ function parseMarkdownBlocks(text) {
       const contentText = nextRec.detail || nextRec.title || '';
       renderMarkdown(body, contentText);
 
-      const shouldOfferCollapse = !isCodex && (contentText.length > 1000 || contentText.split('\n').length > 16);
+      const shouldOfferCollapse = isAntigravity && (contentText.length > 1000 || contentText.split('\n').length > 16);
       expandBtn.hidden = !shouldOfferCollapse;
       if (shouldOfferCollapse && !expanded) {
         body.classList.add('collapsed');
@@ -1533,19 +1692,20 @@ function parseMarkdownBlocks(text) {
     if (rec.kind === '状态') {
       const title = rec.title || '';
       if (rec.status === 'completed' || title.startsWith('本轮完成')) {
+        const targetActor = (rec.meta && rec.meta.agent_display_name) || 'Codex';
         let sec = rec.meta && typeof rec.meta.elapsed_seconds === 'number' ? rec.meta.elapsed_seconds : null;
         if (sec === null) {
           const m = title.match(/(\d+(?:\.\d+)?)s/);
           if (m) sec = parseFloat(m[1]);
         }
         if (sec !== null) {
-          const codexGroups = state.workGroups.filter(g => g.turn === rec.turn && g.actor === 'Codex');
-          if (codexGroups.length === 1) {
-            codexGroups[0].durationSec = sec;
-            codexGroups[0].refreshSummary();
+          const agentGroups = state.workGroups.filter(g => g.turn === rec.turn && g.actor === targetActor);
+          if (agentGroups.length === 1) {
+            agentGroups[0].durationSec = sec;
+            agentGroups[0].refreshSummary();
           }
         }
-        state.activeWorkByKey.delete('Codex\0' + rec.turn);
+        state.activeWorkByKey.delete(targetActor + '\0' + rec.turn);
         return;
       }
       if (rec.status === 'running' || title.includes('已连接')) {
@@ -1581,7 +1741,7 @@ function parseMarkdownBlocks(text) {
       }
       if (!group) {
         const needHeader = !state.lastBlock || state.lastBlock.actor !== rec.actor;
-        group = createWorkGroup(rec.turn, rec.actor, needHeader, rec.time);
+        group = createWorkGroup(rec.turn, rec.actor, needHeader, rec.time, rec.meta);
         stream.appendChild(group.el);
         state.activeWorkByKey.set(key, group);
       }
@@ -1624,6 +1784,7 @@ function parseMarkdownBlocks(text) {
     state.activeWorkByKey.clear();
     state.lastBlock = null;
     state.activeTurn = null;
+    state.activeTurns = [];
     byId('stream').replaceChildren();
   }
 
@@ -1743,17 +1904,22 @@ function parseMarkdownBlocks(text) {
     const threadId = (active && active.thread_id) || (recent && recent.thread_id) || state.latestThreadId;
     state.latestThreadId = threadId || null;
 
+    if (state.defaultAgent) {
+      renderEmptyIcons(resolveAgentIconId(state.defaultAgent, { agent: state.defaultAgent }));
+    }
+
     renderRoomTabs();
 
     const liveBar = byId('liveBar');
-    if (active) {
+    const liveSummary = formatLiveBarSummary(state.activeTurns, active);
+    if (liveSummary) {
       liveBar.hidden = false;
       byId('cancelBtn').disabled = false;
       const liveText = byId('liveText');
       liveText.replaceChildren();
-      liveText.appendChild(el('strong', `Codex 运行中 (${formatDuration(active.elapsed_seconds)})`));
-      if (active.last_activity) {
-        liveText.appendChild(document.createTextNode(' · ' + active.last_activity));
+      liveText.appendChild(el('strong', liveSummary.label));
+      if (liveSummary.detail) {
+        liveText.appendChild(document.createTextNode(' · ' + liveSummary.detail));
       }
     } else {
       liveBar.hidden = true;
@@ -1798,7 +1964,13 @@ function parseMarkdownBlocks(text) {
     state.epoch = decision.nextEpoch;
     state.rev = decision.nextRev;
     if (typeof snap.total === 'number') state.total = snap.total;
+    if ('default_agent' in snap) state.defaultAgent = snap.default_agent;
     if ('active_turn' in snap) state.activeTurn = snap.active_turn;
+    if (Array.isArray(snap.active_turns)) {
+      state.activeTurns = snap.active_turns;
+    } else if ('active_turn' in snap) {
+      state.activeTurns = snap.active_turn ? [snap.active_turn] : [];
+    }
     if (Array.isArray(snap.recent_turns)) state.recentTurns = snap.recent_turns;
 
     const events = Array.isArray(snap.events) ? snap.events : [];
@@ -1833,7 +2005,7 @@ function parseMarkdownBlocks(text) {
     }
     state.pollInFlight = true;
     const pollSeq = state.viewSeq;
-    let nextDelay = document.hidden ? 4500 : (state.activeTurn ? 1000 : 1500);
+    let nextDelay = document.hidden ? 4500 : ((state.activeTurn || state.activeTurns.length > 0) ? 1000 : 1500);
     try {
       let snap;
       if (hasSidecar) {

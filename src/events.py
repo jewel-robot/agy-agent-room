@@ -178,7 +178,19 @@ def _sanitize_meta(meta: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         return cleaned
     # Keep essential scalar fields if oversized
     trimmed: Dict[str, Any] = {}
-    for key in ("tool_kind", "summary", "cwd", "command", "exit_code", "thread_id", "mode", "elapsed_seconds", "path"):
+    for key in (
+        "tool_kind",
+        "summary",
+        "cwd",
+        "command",
+        "exit_code",
+        "thread_id",
+        "mode",
+        "elapsed_seconds",
+        "path",
+        "agent",
+        "agent_display_name",
+    ):
         if key in cleaned:
             val = cleaned[key]
             trimmed[key] = _truncate(val, 400) if isinstance(val, str) else val

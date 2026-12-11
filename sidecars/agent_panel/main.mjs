@@ -97,7 +97,11 @@ app.api(
     const conversationId = getConversationId(data);
     const roomId = typeof data.room_id === 'string' ? data.room_id.trim() : '';
     if (!conversationId || !roomId) return { ok: false, cancelled: false };
-    return runPanelApi('cancel', ['--conversation-id', conversationId, '--room-id', roomId]);
+    const cliArgs = ['--conversation-id', conversationId, '--room-id', roomId];
+    if (typeof data.agent === 'string' && data.agent.trim()) {
+      cliArgs.push('--agent', data.agent.trim());
+    }
+    return runPanelApi('cancel', cliArgs);
   },
   'POST'
 );

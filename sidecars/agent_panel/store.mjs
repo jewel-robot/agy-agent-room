@@ -75,27 +75,50 @@ function isPidAlive(pid) {
   }
 }
 
+function normalizeRunningTurn(turn, nowMs) {
+  if (!turn || typeof turn !== 'object' || turn.status !== 'running') return null;
+  const copy = { ...turn };
+  if (typeof copy.started_epoch_ms === 'number' && copy.started_epoch_ms > 0) {
+    copy.elapsed_seconds = Math.round(Math.max(0, (nowMs - copy.started_epoch_ms) / 100)) / 10;
+  }
+  return copy;
+}
+
 function readLiveState(dataDir) {
   const raw = readJsonSafe(join(dataDir, 'live_state.json'));
   const pid = raw.pid;
   const updatedAt = Number(raw.updated_at || 0);
   const nowSec = Date.now() / 1000;
   if (!isPidAlive(pid) && nowSec - updatedAt > 90) {
-    return { activeByRoom: {}, recentByRoom: {} };
+    return { activeByRoom: {}, activeTurnsByRoom: {}, recentByRoom: {} };
   }
   const activeByRoom = {};
-  const rawActive = raw.active_by_room && typeof raw.active_by_room === 'object' ? raw.active_by_room : {};
+  const activeTurnsByRoom = {};
   const nowMs = Date.now();
-  for (const [rid, turn] of Object.entries(rawActive)) {
-    if (!turn || typeof turn !== 'object' || turn.status !== 'running') continue;
-    const copy = { ...turn };
-    if (typeof copy.started_epoch_ms === 'number' && copy.started_epoch_ms > 0) {
-      copy.elapsed_seconds = Math.round(Math.max(0, (nowMs - copy.started_epoch_ms) / 100)) / 10;
+
+  const rawMulti =
+    raw.active_turns_by_room && typeof raw.active_turns_by_room === 'object' ? raw.active_turns_by_room : {};
+  for (const [rid, turns] of Object.entries(rawMulti)) {
+    if (!Array.isArray(turns)) continue;
+    const running = turns.map((t) => normalizeRunningTurn(t, nowMs)).filter(Boolean);
+    if (running.length > 0) {
+      activeTurnsByRoom[rid] = running;
+      activeByRoom[rid] = running[running.length - 1];
     }
-    activeByRoom[rid] = copy;
   }
+
+  const rawActive = raw.active_by_room && typeof raw.active_by_room === 'object' ? raw.active_by_room : {};
+  for (const [rid, turn] of Object.entries(rawActive)) {
+    if (activeTurnsByRoom[rid] && activeTurnsByRoom[rid].length > 0) continue;
+    const copy = normalizeRunningTurn(turn, nowMs);
+    if (copy) {
+      activeByRoom[rid] = copy;
+      activeTurnsByRoom[rid] = [copy];
+    }
+  }
+
   const recentByRoom = raw.recent_by_room && typeof raw.recent_by_room === 'object' ? raw.recent_by_room : {};
-  return { activeByRoom, recentByRoom };
+  return { activeByRoom, activeTurnsByRoom, recentByRoom };
 }
 
 class RoomTailCache {
@@ -285,7 +308,9 @@ export class SidecarRoomStore {
     const emptyBase = {
       room_id: null,
       room_title: null,
+      default_agent: null,
       thread_id: null,
+      threads: {},
       conversation_id: conv,
       rooms: [],
       epoch: 1,
@@ -296,6 +321,7 @@ export class SidecarRoomStore {
       reset: afterRev <= 0,
       events: [],
       active_turn: null,
+      active_turns: [],
       recent_turns: [],
     };
     // Strictly require exact conversationId — NEVER show other conversations!
@@ -317,10 +343,14 @@ export class SidecarRoomStore {
         if (ca !== cb) return ca < cb ? -1 : 1;
         return String(a.room_id || '').localeCompare(String(b.room_id || ''));
       })
-      .map((m) => ({
-        ...m,
-        running: Boolean(live.activeByRoom[m.room_id]),
-      }));
+      .map((m) => {
+        const roomTurns = Array.isArray(live.activeTurnsByRoom[m.room_id]) ? live.activeTurnsByRoom[m.room_id] : [];
+        return {
+          ...m,
+          running: roomTurns.length > 0 || Boolean(live.activeByRoom[m.room_id]),
+          running_agents: roomTurns.map((t) => t.agent_display_name || t.agent || 'Agent'),
+        };
+      });
 
     if (visible.length === 0) return emptyBase;
 
@@ -347,14 +377,18 @@ export class SidecarRoomStore {
     }
     cache.sync(join(this.dataDir, 'rooms', `${selId}.jsonl`));
     const snap = cache.snapshot({ afterRev, epoch, maxBytes });
+    const activeTurns = Array.isArray(live.activeTurnsByRoom[selId]) ? live.activeTurnsByRoom[selId] : [];
     return {
       ...snap,
       room_id: selId,
       room_title: selected.title || selId,
+      default_agent: selected.default_agent || null,
       thread_id: selected.thread_id || null,
+      threads: selected.threads && typeof selected.threads === 'object' ? selected.threads : {},
       conversation_id: conv,
       rooms: visible,
-      active_turn: live.activeByRoom[selId] || null,
+      active_turn: activeTurns.length > 0 ? activeTurns[activeTurns.length - 1] : (live.activeByRoom[selId] || null),
+      active_turns: activeTurns,
       recent_turns: Array.isArray(live.recentByRoom[selId]) ? live.recentByRoom[selId] : [],
     };
   }

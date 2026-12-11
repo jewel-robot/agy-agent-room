@@ -3,7 +3,7 @@
   "args": ["main.mjs"],
   "restart_policy": "always",
   "display_name": "Agent Room",
-  "description": "Live per-conversation Bot Group Chat side panel for Antigravity + Codex CLI collaboration.",
+  "description": "Live per-conversation Bot Group Chat side panel for Antigravity + local Coding Agent CLIs.",
   "has_web_ui": true,
   "agent_permissions": {
     "allows_user_interactions": false

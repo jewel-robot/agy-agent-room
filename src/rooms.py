@@ -259,10 +259,37 @@ def lookup_active_room_for_conversation(data_dir: Path, conversation_id: str) ->
             return None
         if room.get("conversation_id") != conv:
             return None
-        # Only capture Antigravity tool calls into a room where Codex collaboration actually started
-        if not (room.get("started") or room.get("thread_id")):
+        # Only capture Antigravity tool calls into a room where agent collaboration actually started
+        if not (room.get("started") or room.get("thread_id") or bool(room.get("threads"))):
             return None
         return room_id
+
+
+def _normalize_room_meta(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Ensure room metadata carries backward-compatible `threads` map and `default_agent`."""
+    meta = dict(raw)
+    raw_threads = meta.get("threads")
+    threads: Dict[str, str] = {}
+    if isinstance(raw_threads, dict):
+        for k, v in raw_threads.items():
+            if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip():
+                threads[k.strip().lower()] = v.strip()
+    raw_tid = meta.get("thread_id")
+    tid = raw_tid.strip() if isinstance(raw_tid, str) and raw_tid.strip() else None
+    raw_default = meta.get("default_agent")
+    default_agent = raw_default.strip().lower() if isinstance(raw_default, str) and raw_default.strip() else None
+
+    if tid and not threads:
+        threads[default_agent or "codex"] = tid
+    if default_agent is None and threads:
+        default_agent = next(iter(threads.keys()))
+    if tid is None and threads:
+        tid = threads.get(default_agent or "") or next(iter(threads.values()))
+
+    meta["threads"] = threads
+    meta["thread_id"] = tid
+    meta["default_agent"] = default_agent
+    return meta
 
 
 def validate_room_id(raw: Optional[str]) -> Optional[str]:
@@ -375,7 +402,9 @@ class RoomManager:
                         "title": title,
                         "workspace": workspace_str,
                         "conversation_id": conv_id,
+                        "default_agent": "codex",
                         "thread_id": thread_id,
+                        "threads": ({"codex": thread_id} if thread_id else {}),
                         "started": True,
                         "created_at": str(kept[0].get("time") or now),
                         "updated_at": str(kept[-1].get("time") or now),
@@ -392,9 +421,12 @@ class RoomManager:
 
     def _load_registry_locked(self) -> Dict[str, Any]:
         reg = _read_json_safe(self.registry_path)
-        rooms = reg.get("rooms")
-        if not isinstance(rooms, dict):
-            rooms = {}
+        raw_rooms = reg.get("rooms")
+        rooms: Dict[str, Dict[str, Any]] = {}
+        if isinstance(raw_rooms, dict):
+            for rid, meta in raw_rooms.items():
+                if isinstance(rid, str) and isinstance(meta, dict):
+                    rooms[rid] = _normalize_room_meta(meta)
         active_by_conv = reg.get("active_by_conversation")
         if not isinstance(active_by_conv, dict):
             active_by_conv = {}
@@ -550,6 +582,7 @@ class RoomManager:
         room_id: Optional[str] = None,
         room_title: Optional[str] = None,
         thread_id: Optional[str] = None,
+        agent: Optional[str] = None,
         conversation_id: Optional[str] = None,
         new_room: bool = False,
         mode: str = "review",
@@ -560,13 +593,14 @@ class RoomManager:
         Default A policy:
         - Explicit `room_id` always selects that room.
         - `new_room=True` always creates a fresh room bound to `conversation_id`.
-        - Existing `thread_id` reuses the room owning that thread.
+        - Existing `thread_id` reuses the room owning that thread (for this agent or legacy thread_id).
         - Otherwise, if `conversation_id` already has an active room (and no different
           `room_title` was requested), reuse that session's room so 1 Antigravity
           conversation defaults to 1 clean room.
         """
         explicit_rid = validate_room_id(room_id)
         clean_title = (room_title or "").strip()[:80]
+        clean_agent = agent.strip().lower() if isinstance(agent, str) and agent.strip() else None
         conv = (conversation_id or "").strip()
         ws_str = str(workspace) if workspace is not None else ""
         now = _now_iso()
@@ -584,9 +618,16 @@ class RoomManager:
             elif not new_room:
                 if thread_id:
                     for rid, meta in rooms.items():
-                        if meta.get("thread_id") == thread_id:
+                        threads = meta.get("threads") if isinstance(meta.get("threads"), dict) else {}
+                        if clean_agent and threads.get(clean_agent) == thread_id:
                             chosen_id = rid
                             break
+                    if chosen_id is None:
+                        for rid, meta in rooms.items():
+                            threads = meta.get("threads") if isinstance(meta.get("threads"), dict) else {}
+                            if meta.get("thread_id") == thread_id or thread_id in threads.values():
+                                chosen_id = rid
+                                break
                 if chosen_id is None and conv:
                     candidate_id = active_by_conv.get(conv)
                     if candidate_id and candidate_id in rooms:
@@ -622,12 +663,18 @@ class RoomManager:
                             idx += 1
                         title = f"{base_name} #{idx}"
 
+                init_threads: Dict[str, str] = {}
+                if thread_id:
+                    init_threads[clean_agent or "codex"] = thread_id
+
                 rooms[chosen_id] = {
                     "room_id": chosen_id,
                     "title": title,
                     "workspace": ws_str,
                     "conversation_id": conv,
+                    "default_agent": clean_agent or ("codex" if thread_id else None),
                     "thread_id": thread_id,
+                    "threads": init_threads,
                     "started": bool(started or thread_id),
                     "created_at": now,
                     "updated_at": now,
@@ -639,8 +686,18 @@ class RoomManager:
                     meta["title"] = clean_title
                 if ws_str and not meta.get("workspace"):
                     meta["workspace"] = ws_str
-                if thread_id and not meta.get("thread_id"):
-                    meta["thread_id"] = thread_id
+                if clean_agent and not meta.get("default_agent"):
+                    meta["default_agent"] = clean_agent
+                if thread_id:
+                    threads = meta.get("threads")
+                    if not isinstance(threads, dict):
+                        threads = {}
+                        meta["threads"] = threads
+                    agent_key = clean_agent or meta.get("default_agent") or "codex"
+                    if agent_key not in threads:
+                        threads[agent_key] = thread_id
+                    if not meta.get("thread_id"):
+                        meta["thread_id"] = thread_id
                 if started or thread_id:
                     meta["started"] = True
                 if conv and not meta.get("conversation_id"):
@@ -650,19 +707,27 @@ class RoomManager:
                 active_by_conv[conv] = chosen_id
             reg["focused_room_id"] = chosen_id
             self._save_registry_locked(reg)
-            room_meta = dict(rooms[chosen_id])
+            room_meta = _normalize_room_meta(rooms[chosen_id])
 
         return room_meta, self.get_store(room_meta["room_id"])
 
-    def bind_thread(self, room_id: str, thread_id: str) -> None:
+    def bind_thread(self, room_id: str, thread_id: str, agent: str = "codex") -> None:
         rid = validate_room_id(room_id)
         if not rid or not thread_id:
             return
+        agent_key = (agent or "codex").strip().lower() or "codex"
         with cross_process_lock(self.lock_path):
             reg = self._load_registry_locked()
             meta = reg["rooms"].get(rid)
             if isinstance(meta, dict):
+                threads = meta.get("threads")
+                if not isinstance(threads, dict):
+                    threads = {}
+                    meta["threads"] = threads
+                threads[agent_key] = thread_id
                 meta["thread_id"] = thread_id
+                if not meta.get("default_agent"):
+                    meta["default_agent"] = agent_key
                 meta["started"] = True
                 meta["updated_at"] = _now_iso()
                 self._save_registry_locked(reg)

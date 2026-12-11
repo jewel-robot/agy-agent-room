@@ -26,7 +26,7 @@ from .rooms import RoomManager, validate_room_id
 
 
 SERVER_NAME = "agent-room"
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.4.0"
 APP_RESOURCE_URI = "ui://agent-room/panel.html"
 APP_MIME_TYPE = "text/html;profile=mcp-app"
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
@@ -70,17 +70,21 @@ def _file_uri_to_path(uri: str) -> Optional[Path]:
         return None
 
 
-def _build_tools() -> List[Dict[str, Any]]:
+def _build_tools(agent_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    supported = list(agent_ids) if agent_ids else ["codex", "claude", "opencode", "pi"]
+    agent_enum_desc = ", ".join(supported)
     return [
         {
             "name": "agent_turn",
             "description": (
-                "Send one collaborative turn to the local Codex CLI in an isolated Agent Room. "
-                "Each Antigravity conversation defaults to its own dedicated Room; pass `new_room=true` "
-                "(optionally with `room_title`) to open an additional room in the same conversation, or "
-                "`room_id` to target a specific room. Multiple `review` rooms can run in parallel; "
-                "`work` turns in the same workspace are mutually exclusive. Reuse `thread_id` for "
-                "follow-ups or terminal `codex resume <thread_id>`."
+                "Send one collaborative turn to a local Coding Agent CLI ("
+                + agent_enum_desc
+                + ") in an isolated Agent Room. "
+                "Each Antigravity conversation defaults to its own dedicated Room; pass `agent` to choose "
+                "which CLI agent replies (different agents can run concurrently in `review` mode inside the same Room!). "
+                "Pass `new_room=true` (optionally with `room_title`) to open an additional room in the same conversation, "
+                "or `room_id` to target a specific room. Multiple `review` turns run in parallel; `work` turns in the "
+                "same workspace are mutually exclusive across all agents. Reuse `thread_id` for follow-ups or terminal resume."
             ),
             "inputSchema": {
                 "type": "object",
@@ -90,7 +94,15 @@ def _build_tools() -> List[Dict[str, Any]]:
                     "message": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Prompt, context, proposal, or review request for Codex.",
+                        "description": "Prompt, context, proposal, or review request for the agent.",
+                    },
+                    "agent": {
+                        "type": "string",
+                        "enum": supported,
+                        "description": (
+                            f"Optional Coding Agent CLI to invoke ({agent_enum_desc}). "
+                            "Defaults to room's default_agent -> AGENT_ROOM_DEFAULT_AGENT -> first installed CLI."
+                        ),
                     },
                     "workspace": {
                         "type": "string",
@@ -100,7 +112,7 @@ def _build_tools() -> List[Dict[str, Any]]:
                     "thread_id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Existing local Codex session UUID to resume.",
+                        "description": "Existing local CLI session / thread ID to resume.",
                     },
                     "room_id": {
                         "type": "string",
@@ -121,18 +133,18 @@ def _build_tools() -> List[Dict[str, Any]]:
                         "type": "string",
                         "enum": ["review", "work"],
                         "default": "review",
-                        "description": "review = read-only sandbox; work = workspace-write sandbox.",
+                        "description": "review = read-only sandbox/tools; work = workspace-write mode.",
                     },
                     "model": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Optional Codex model override (passed via -m).",
+                        "description": "Optional model override passed to the selected CLI agent.",
                     },
                     "timeout_seconds": {
                         "type": "integer",
                         "minimum": 10,
                         "maximum": 3600,
-                        "description": "Maximum execution time before terminating Codex (default 600s).",
+                        "description": "Maximum execution time before terminating the agent (default 600s).",
                     },
                     "wait_seconds": {
                         "type": "integer",
@@ -147,9 +159,27 @@ def _build_tools() -> List[Dict[str, Any]]:
             },
         },
         {
+            "name": "agent_providers",
+            "description": (
+                "Probe and list locally installed Coding Agent CLIs (Codex, Claude Code, OpenCode, Pi) "
+                "with availability, binary path, version, capabilities, and active default."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "include_version": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Run `<cli> --version` to report installed CLI versions (default true).",
+                    },
+                },
+            },
+        },
+        {
             "name": "agent_status",
             "description": (
-                "Check status and progress of a running or recent Codex turn (filter by `turn_id` or `room_id`), "
+                "Check status and progress of a running or recent agent turn (filter by `turn_id`, `room_id`, or `agent`), "
                 "or long-poll until it finishes."
             ),
             "inputSchema": {
@@ -164,6 +194,11 @@ def _build_tools() -> List[Dict[str, Any]]:
                         "type": "string",
                         "description": "Optional Agent Room ID.",
                     },
+                    "agent": {
+                        "type": "string",
+                        "enum": supported,
+                        "description": "Optional Coding Agent ID filter.",
+                    },
                     "wait_seconds": {
                         "type": "integer",
                         "minimum": 0,
@@ -176,7 +211,7 @@ def _build_tools() -> List[Dict[str, Any]]:
         },
         {
             "name": "agent_cancel",
-            "description": "Cancel a running Codex turn (specify `room_id` or `turn_id` if multiple rooms are running).",
+            "description": "Cancel a running agent turn (specify `room_id`, `agent`, or `turn_id` if multiple turns are running).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": False,
@@ -188,6 +223,11 @@ def _build_tools() -> List[Dict[str, Any]]:
                     "room_id": {
                         "type": "string",
                         "description": "Optional Agent Room ID to cancel.",
+                    },
+                    "agent": {
+                        "type": "string",
+                        "enum": supported,
+                        "description": "Optional Coding Agent ID to cancel inside the room.",
                     },
                 },
             },
@@ -298,7 +338,7 @@ class McpServer:
         self._cached_roots: Optional[List[Path]] = None
         self._next_server_req_id = 1
         self._pending_responses: Dict[Any, Dict[str, Any]] = {}
-        self._tools = _build_tools()
+        self._tools = _build_tools(list(self.turns.registry.supported_ids()))
         self._http_panel = HttpPanelServer(
             html_loader=self._load_panel_html_bytes,
             snapshot_provider=self._http_snapshot,
@@ -316,7 +356,9 @@ class McpServer:
         decorated: List[Dict[str, Any]] = []
         for meta in room_list:
             item = dict(meta)
-            item["running"] = self.turns.is_room_running(meta["room_id"])
+            active_in_room = self.turns.active_summaries(room_id=meta["room_id"])
+            item["running"] = len(active_in_room) > 0
+            item["running_agents"] = [a["agent"] for a in active_in_room]
             decorated.append(item)
         return decorated
 
@@ -360,6 +402,7 @@ class McpServer:
             # Backward compatibility: if legacy single-store `self.events` has events and no rooms exist yet
             if self.events is not None and scope == "all":
                 snap = self.events.snapshot(after_rev=after_rev, epoch=epoch, max_bytes=max_bytes)
+                active_list = self.turns.active_summaries()
                 snap.update(
                     {
                         "room_id": None,
@@ -368,7 +411,8 @@ class McpServer:
                         "conversation_id": conv,
                         "rooms": decorated_rooms,
                         "has_other_rooms": False,
-                        "active_turn": self.turns.active_summary(),
+                        "active_turn": active_list[-1] if active_list else None,
+                        "active_turns": active_list,
                         "recent_turns": self.turns.recent_turns(limit=8),
                         "allow_edits": self.turns.allow_edits,
                         "server_version": SERVER_VERSION,
@@ -390,6 +434,7 @@ class McpServer:
                 "reset": after_rev <= 0,
                 "events": [],
                 "active_turn": None,
+                "active_turns": [],
                 "recent_turns": [],
                 "allow_edits": self.turns.allow_edits,
                 "server_version": SERVER_VERSION,
@@ -398,16 +443,20 @@ class McpServer:
         sel_id = selected["room_id"]
         store = self.rooms.get_store(sel_id)
         snap = store.snapshot(after_rev=after_rev, epoch=epoch, max_bytes=max_bytes)
+        room_active = self.turns.active_summaries(room_id=sel_id)
         snap.update(
             {
                 "room_id": sel_id,
                 "room_title": selected.get("title"),
+                "default_agent": selected.get("default_agent"),
                 "thread_id": selected.get("thread_id"),
+                "threads": selected.get("threads") or {},
                 "scope": scope,
                 "conversation_id": conv,
                 "rooms": decorated_rooms,
                 "has_other_rooms": has_other_rooms,
-                "active_turn": self.turns.active_summary(room_id=sel_id),
+                "active_turn": room_active[-1] if room_active else None,
+                "active_turns": room_active,
                 "recent_turns": self.turns.recent_turns(limit=8, room_id=sel_id),
                 "allow_edits": self.turns.allow_edits,
                 "server_version": SERVER_VERSION,
@@ -481,14 +530,24 @@ class McpServer:
         self.rooms.touch_room(rid, conversation_id=conv)
         return {"focused": True, "room_id": rid}
 
-    def _ui_cancel(self, room_id: Optional[str] = None) -> Dict[str, Any]:
+    def _ui_cancel(self, room_id: Optional[str] = None, agent: Optional[str] = None) -> Dict[str, Any]:
         try:
             rid = validate_room_id(room_id) if room_id else None
-            cancelled = self.turns.cancel(room_id=rid, reason="在面板中手动取消")
+            if rid:
+                cancelled_list = self.turns.cancel_room(rid, agent=agent, reason="在面板中手动取消")
+                if not cancelled_list:
+                    return {"cancelled": False, "message": "当前房间没有运行中的 Agent 任务。"}
+                return {
+                    "cancelled": True,
+                    "room_id": rid,
+                    "turn_id": cancelled_list[0].turn_id,
+                    "cancelled_turns": [c.turn_id for c in cancelled_list],
+                }
+            cancelled = self.turns.cancel(agent=agent, reason="在面板中手动取消")
         except ValueError as exc:
             return {"cancelled": False, "message": str(exc)}
         if cancelled is None:
-            return {"cancelled": False, "message": "当前房间没有运行中的 Codex 任务。"}
+            return {"cancelled": False, "message": "当前房间没有运行中的 Agent 任务。"}
         return {"cancelled": True, "turn_id": cancelled.turn_id, "room_id": cancelled.room_id}
 
     def _ui_clear(self, room_id: Optional[str] = None) -> Dict[str, Any]:
@@ -665,7 +724,7 @@ class McpServer:
                         {
                             "uri": APP_RESOURCE_URI,
                             "name": "Agent Room Panel",
-                            "description": "Live multi-room group-chat viewer for Antigravity + Codex CLI collaboration.",
+                            "description": "Live multi-room, multi-agent group-chat viewer for Antigravity + local Coding Agent CLIs.",
                             "mimeType": APP_MIME_TYPE,
                             "_meta": {"ui": {"prefersBorder": False}},
                         }
@@ -754,6 +813,8 @@ class McpServer:
 
         if name == "agent_turn":
             self._call_agent_turn(request_id, arguments, progress_token)
+        elif name == "agent_providers":
+            self._call_agent_providers(request_id, arguments)
         elif name == "agent_status":
             self._call_agent_status(request_id, arguments)
         elif name == "agent_cancel":
@@ -767,7 +828,7 @@ class McpServer:
         elif name == "agent_room_poll":
             self._call_ui_poll(request_id, arguments)
         elif name == "agent_room_cancel":
-            res = self._ui_cancel(arguments.get("room_id"))
+            res = self._ui_cancel(arguments.get("room_id"), agent=arguments.get("agent"))
             self.reply(
                 request_id,
                 {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}], "structuredContent": res},
@@ -868,6 +929,14 @@ class McpServer:
                     thread_id = validate_thread_id(arguments.get("thread_id"))
                     validate_model(arguments.get("model"))
                     req_room_id = validate_room_id(arguments.get("room_id"))
+                    raw_agent = arguments.get("agent")
+                    if raw_agent is not None:
+                        if not isinstance(raw_agent, str) or not raw_agent.strip():
+                            raise ValueError("agent must be a non-empty string.")
+                        # Validate requested agent before creating/resolving a room
+                        explicit_agent = self.turns.registry.normalize_id(raw_agent)
+                    else:
+                        explicit_agent = None
                     room_title = arguments.get("room_title")
                     if room_title is not None and not isinstance(room_title, str):
                         raise ValueError("room_title must be a string.")
@@ -888,6 +957,7 @@ class McpServer:
                         room_id=req_room_id,
                         room_title=room_title,
                         thread_id=thread_id,
+                        agent=explicit_agent,
                         conversation_id=conv_id,
                         new_room=new_room,
                         mode=mode,
@@ -898,6 +968,7 @@ class McpServer:
                         arguments,
                         room_id=room_meta["room_id"],
                         room_title=room_meta["title"],
+                        room_default_agent=room_meta.get("default_agent"),
                         event_store=room_store,
                         resolved_workspace=workspace,
                         request_id=request_id,
@@ -943,15 +1014,44 @@ class McpServer:
 
         threading.Thread(target=runner, daemon=True, name="mcp-agent-turn").start()
 
+    def _call_agent_providers(self, request_id: Any, arguments: Dict[str, Any]) -> None:
+        include_version = bool(arguments.get("include_version", True))
+        providers = self.turns.registry.probe_all(include_version=include_version)
+        default_id = self.turns.registry.default_agent_id()
+        lines = []
+        for p in providers:
+            status = "可用" if p["available"] else "未安装"
+            default_tag = " [默认]" if p.get("default") else ""
+            ver = f" · {p['version']}" if p.get("version") else ""
+            bpath = f" · `{p['binary_path']}`" if p.get("binary_path") else ""
+            lines.append(f"- {p['display_name']} (`{p['id']}`){default_tag}: {status}{ver}{bpath}")
+        self.reply(
+            request_id,
+            {
+                "content": [{"type": "text", "text": "\n".join(lines)}],
+                "structuredContent": {"default_agent": default_id, "providers": providers},
+            },
+        )
+
     def _call_agent_status(self, request_id: Any, arguments: Dict[str, Any]) -> None:
         turn_id = arguments.get("turn_id")
         room_id = arguments.get("room_id")
+        agent = arguments.get("agent")
         if turn_id is not None and not isinstance(turn_id, str):
             self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": "turn_id must be a string."}]})
             return
         if room_id is not None and not isinstance(room_id, str):
             self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": "room_id must be a string."}]})
             return
+        if agent is not None:
+            if not isinstance(agent, str):
+                self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": "agent must be a string."}]})
+                return
+            try:
+                agent = self.turns.registry.normalize_id(agent)
+            except ValueError as exc:
+                self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": str(exc)}]})
+                return
         raw_wait = arguments.get("wait_seconds", 0)
         if isinstance(raw_wait, bool) or not isinstance(raw_wait, (int, float)) or raw_wait < 0:
             self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": "wait_seconds must be >= 0."}]})
@@ -959,10 +1059,11 @@ class McpServer:
         wait_seconds = float(min(120, raw_wait))
 
         def waiter() -> None:
-            record = self.turns.get_turn(turn_id=turn_id, room_id=room_id)
+            record = self.turns.get_turn(turn_id=turn_id, room_id=room_id, agent=agent)
             if record is None:
                 active_list = self.turns.active_summaries()
-                msg = f"未找到轮次 {turn_id or room_id}。" if (turn_id or room_id) else "当前没有运行中或历史 Codex 轮次。"
+                filter_desc = turn_id or room_id or agent
+                msg = f"未找到轮次 {filter_desc}。" if filter_desc else "当前没有运行中或历史 Agent 轮次。"
                 self.reply(
                     request_id,
                     {"content": [{"type": "text", "text": msg}], "structuredContent": {"found": False, "active_turns": active_list}},
@@ -991,14 +1092,18 @@ class McpServer:
     def _call_agent_cancel(self, request_id: Any, arguments: Dict[str, Any]) -> None:
         turn_id = arguments.get("turn_id")
         room_id = arguments.get("room_id")
+        agent = arguments.get("agent")
         if turn_id is not None and not isinstance(turn_id, str):
             self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": "turn_id must be a string."}]})
             return
         if room_id is not None and not isinstance(room_id, str):
             self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": "room_id must be a string."}]})
             return
+        if agent is not None and not isinstance(agent, str):
+            self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": "agent must be a string."}]})
+            return
         try:
-            record = self.turns.cancel(turn_id=turn_id, room_id=room_id)
+            record = self.turns.cancel(turn_id=turn_id, room_id=room_id, agent=agent)
         except ValueError as exc:
             self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": str(exc)}]})
             return
@@ -1006,7 +1111,7 @@ class McpServer:
             self.reply(
                 request_id,
                 {
-                    "content": [{"type": "text", "text": "当前没有匹配的运行中 Codex 轮次。"}],
+                    "content": [{"type": "text", "text": "当前没有匹配的运行中 Agent 轮次。"}],
                     "structuredContent": {"cancelled": False},
                 },
             )
@@ -1018,7 +1123,7 @@ class McpServer:
                 "content": [
                     {
                         "type": "text",
-                        "text": f"已取消 {record.turn_id}（room: {record.room_id}, thread: {record.thread_id or 'unknown'}）。",
+                        "text": f"已取消 {record.agent_display_name} {record.turn_id}（room: {record.room_id}, thread: {record.thread_id or 'unknown'}）。",
                     }
                 ],
                 "structuredContent": {"cancelled": True, "turn": record.to_summary(include_answer=False)},
@@ -1049,8 +1154,13 @@ class McpServer:
             lines = []
             for r in room_list:
                 status = " [运行中]" if r["running"] else ""
+                threads_map = r.get("threads") if isinstance(r.get("threads"), dict) else {}
+                if threads_map:
+                    thread_desc = ", ".join(f"{k}:{v}" for k, v in threads_map.items())
+                else:
+                    thread_desc = str(r.get("thread_id") or "pending")
                 lines.append(
-                    f"- {r['title']} (`{r['room_id']}`){status} · thread: {r.get('thread_id') or 'pending'} · {r.get('workspace') or ''}"
+                    f"- {r['title']} (`{r['room_id']}`){status} · threads: {thread_desc} · {r.get('workspace') or ''}"
                 )
             text = "\n".join(lines)
         self.reply(
@@ -1092,12 +1202,14 @@ class McpServer:
             lines.append(f"Agent Room「{snap['room_title']}」（`{snap['room_id']}`）已就绪，共 {snap['total']} 条记录。")
         else:
             lines.append("当前对话暂无 Agent Room 记录。")
-        if snap["active_turn"]:
-            act = snap["active_turn"]
-            lines.append(
-                f"当前运行中：{act['turn_id']} ({act['mode']})，已耗时 {act['elapsed_seconds']}s，"
-                f"thread: {act['thread_id'] or 'pending'}。"
-            )
+        active_turns = snap.get("active_turns") or ([snap["active_turn"]] if snap.get("active_turn") else [])
+        if active_turns:
+            for act in active_turns:
+                aname = act.get("agent_display_name") or act.get("agent") or "Agent"
+                lines.append(
+                    f"当前运行中：{aname} · {act['turn_id']} ({act['mode']})，已耗时 {act['elapsed_seconds']}s，"
+                    f"thread: {act['thread_id'] or 'pending'}。"
+                )
         if open_http:
             url = self._http_panel.open(room_id=snap["room_id"], scope="session")
             snap["http_url"] = url
@@ -1240,6 +1352,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Restrict Codex turns to workspaces inside these directories (repeatable)",
     )
     parser.add_argument("--codex", help="Path to the native Codex executable")
+    parser.add_argument("--claude", help="Path to the Claude Code CLI executable")
+    parser.add_argument("--opencode", help="Path to the OpenCode CLI executable")
+    parser.add_argument("--pi", help="Path to the Pi Coding Agent CLI executable")
+    parser.add_argument("--default-agent", help="Default Coding Agent ID (codex, claude, opencode, pi)")
     edits_group = parser.add_mutually_exclusive_group()
     edits_group.add_argument("--allow-edits", action="store_true", default=None, help="Allow mode='work' edits")
     edits_group.add_argument("--read-only", action="store_true", default=None, help="Disable mode='work' edits")
@@ -1301,11 +1417,19 @@ def main(argv: Optional[List[str]] = None) -> None:
     panel_html = args.panel_html or (plugin_root / "ui" / "panel.html")
     data_dir = resolve_data_dir(args.data_dir)
 
+    agent_paths = {
+        "codex": args.codex,
+        "claude": args.claude,
+        "opencode": args.opencode,
+        "pi": args.pi,
+    }
     rooms = RoomManager(data_dir=data_dir)
     turns = TurnManager(
         default_workspace=default_workspace,
         allowed_roots=allowed_roots,
         codex_path=args.codex,
+        agent_paths=agent_paths,
+        default_agent=args.default_agent,
         allow_edits=allow_edits,
         default_timeout=timeout,
         max_concurrent=max_concurrent,

@@ -71,6 +71,7 @@ def main() -> None:
     parser.add_argument("--data-dir", help="Plugin data directory")
     parser.add_argument("--conversation-id", required=True, help="Exact Antigravity conversationId")
     parser.add_argument("--room-id", help="Target room ID")
+    parser.add_argument("--agent", help="Optional target agent ID for targeted cancellation")
     parser.add_argument("--workspace", help="Workspace path or file:// URI")
     parser.add_argument("--title", help="Optional room title")
     args = parser.parse_args()
@@ -107,8 +108,14 @@ def main() -> None:
     if args.action == "focus":
         live = _load_live_state(data_dir)
         active_by_room = live.get("active_by_room") if isinstance(live.get("active_by_room"), dict) else {}
+        active_turns_by_room = (
+            live.get("active_turns_by_room") if isinstance(live.get("active_turns_by_room"), dict) else {}
+        )
         session_rooms = rm.list_rooms(conversation_id=conv, scope="session")
-        if any(r["room_id"] in active_by_room for r in session_rooms):
+        if any(
+            r["room_id"] in active_by_room or bool(active_turns_by_room.get(r["room_id"]))
+            for r in session_rooms
+        ):
             print(json.dumps({"ok": True, "focused": False, "room_id": rid}))
             return
         rm.touch_room(rid, conversation_id=conv)
@@ -117,8 +124,14 @@ def main() -> None:
 
     if args.action == "cancel":
         cancel_dir = _ensure_private_dir(data_dir / "cancel_requests")
-        cancel_path = cancel_dir / f"{rid}.cancel"
-        tmp_path = cancel_dir / f".{rid}.{os.getpid()}.tmp"
+        raw_agent = (args.agent or "").strip().lower()
+        clean_agent = "".join(ch for ch in raw_agent if ch.isalnum() or ch in ("-", "_")) if raw_agent else ""
+        if clean_agent:
+            cancel_path = cancel_dir / f"{rid}__{clean_agent}.cancel"
+            tmp_path = cancel_dir / f".{rid}__{clean_agent}.{os.getpid()}.tmp"
+        else:
+            cancel_path = cancel_dir / f"{rid}.cancel"
+            tmp_path = cancel_dir / f".{rid}.{os.getpid()}.tmp"
         fd = open_private_file(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
         fh = None
         try:
@@ -126,11 +139,14 @@ def main() -> None:
         except Exception:
             os.close(fd)
             raise
+        payload: Dict[str, Any] = {"room_id": rid, "reason": "在面板中手动取消", "ts": time.time()}
+        if clean_agent:
+            payload["agent"] = clean_agent
         with fh:
-            json.dump({"room_id": rid, "reason": "在面板中手动取消", "ts": time.time()}, fh, ensure_ascii=False)
+            json.dump(payload, fh, ensure_ascii=False)
             fh.flush()
         os.replace(str(tmp_path), str(cancel_path))
-        print(json.dumps({"ok": True, "cancelled": True, "room_id": rid}))
+        print(json.dumps({"ok": True, "cancelled": True, "room_id": rid, "agent": clean_agent or None}))
         return
 
 

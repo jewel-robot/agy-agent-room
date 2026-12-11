@@ -3,7 +3,7 @@
 
 This guarantees 100% exact per-conversation isolation even when multiple Antigravity
 conversations or windows run concurrently against the shared MCP server.
-Always outputs `{}` on stdout so it never alters permissions or injects notices.
+Leaves stdout empty so PreToolUse acts as a pure passive observer without altering permissions.
 """
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from src.rooms import record_pending_call, write_session_context
 
 AGENT_ROOM_TOOLS = {
     "agent_turn",
+    "agent_providers",
     "agent_status",
     "agent_cancel",
     "agent_rooms",
@@ -96,7 +97,7 @@ def main() -> None:
     except Exception:
         pass
     finally:
-        sys.stdout.write("{}\n")
+        # Leave stdout empty so PreToolUse acts as a pure passive observer without altering permissions.
         sys.stdout.flush()
 
 
