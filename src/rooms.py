@@ -1,0 +1,771 @@
+"""Per-room isolated event stores, room registry, and Antigravity session context routing."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+import uuid
+
+from .events import (
+    DEFAULT_MAX_EVENTS,
+    EventStore,
+    _ensure_private_dir,
+    cross_process_lock,
+    open_private_file,
+)
+
+
+SAFE_ROOM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$")
+SESSION_CONTEXT_TTL_SECONDS = 1800.0
+PENDING_CALL_TTL_SECONDS = 30.0
+MAX_ROOMS = 80
+
+
+def hash_tool_call(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> str:
+    """Deterministic fingerprint for correlating PreToolUse hook calls with MCP tools/call."""
+    payload = {
+        "tool": (tool_name or "").strip(),
+        "args": arguments if isinstance(arguments, dict) else {},
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def record_pending_call(
+    data_dir: Path,
+    *,
+    tool_name: str,
+    arguments: Optional[Dict[str, Any]],
+    conversation_id: str,
+    workspace_paths: Optional[List[str]] = None,
+    cwd: str = "",
+) -> None:
+    """Record exact conversationId immediately before an MCP tool executes (from PreToolUse)."""
+    conv = (conversation_id or "").strip()
+    if not conv or not tool_name:
+        return
+    safe_dir = _ensure_private_dir(data_dir)
+    lock_path = safe_dir / "rooms.lock"
+    pending_path = safe_dir / "pending_calls.json"
+    now = time.time()
+    sig = hash_tool_call(tool_name, arguments)
+    norm_ws: List[str] = []
+    for raw_ws in list(workspace_paths or []) + ([cwd] if cwd else []):
+        if isinstance(raw_ws, str) and raw_ws.strip():
+            try:
+                norm_ws.append(str(Path(raw_ws).expanduser().resolve()))
+            except OSError:
+                norm_ws.append(raw_ws.strip())
+
+    with cross_process_lock(lock_path):
+        state = _read_json_safe(pending_path)
+        entries = state.get("entries")
+        if not isinstance(entries, list):
+            entries = []
+        fresh = [
+            e for e in entries
+            if isinstance(e, dict) and (now - float(e.get("ts") or 0)) <= PENDING_CALL_TTL_SECONDS
+        ][-30:]
+        fresh.append(
+            {
+                "sig": sig,
+                "tool": tool_name.strip(),
+                "conversation_id": conv,
+                "workspace_paths": norm_ws,
+                "ts": now,
+            }
+        )
+        _write_json_atomic(pending_path, {"entries": fresh})
+
+
+def pop_pending_call_context(
+    data_dir: Path,
+    *,
+    tool_name: str,
+    arguments: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Pop the exact conversationId recorded by PreToolUse for this MCP tool call."""
+    if not tool_name:
+        return None
+    safe_dir = _ensure_private_dir(data_dir)
+    lock_path = safe_dir / "rooms.lock"
+    pending_path = safe_dir / "pending_calls.json"
+    if not pending_path.exists():
+        return None
+    now = time.time()
+    sig = hash_tool_call(tool_name, arguments)
+
+    with cross_process_lock(lock_path):
+        state = _read_json_safe(pending_path)
+        entries = state.get("entries")
+        if not isinstance(entries, list):
+            return None
+        fresh = [
+            e for e in entries
+            if isinstance(e, dict) and (now - float(e.get("ts") or 0)) <= PENDING_CALL_TTL_SECONDS
+        ]
+        matched_idx: Optional[int] = None
+        for idx, entry in enumerate(fresh):
+            if entry.get("sig") == sig:
+                matched_idx = idx
+                break
+        if matched_idx is None:
+            # Fallback: exact tool name match within 3s if host normalized optional default args
+            for idx in range(len(fresh) - 1, -1, -1):
+                entry = fresh[idx]
+                if entry.get("tool") == tool_name.strip() and (now - float(entry.get("ts") or 0)) <= 3.0:
+                    matched_idx = idx
+                    break
+        if matched_idx is None:
+            if len(fresh) != len(entries):
+                _write_json_atomic(pending_path, {"entries": fresh})
+            return None
+        matched = fresh.pop(matched_idx)
+        _write_json_atomic(pending_path, {"entries": fresh})
+        return matched
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = open_private_file(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    fh = None
+    try:
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+    try:
+        with fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+        os.replace(str(tmp_path), str(path))
+    except Exception:
+        try:
+            if tmp_path.exists() or tmp_path.is_symlink():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _read_json_safe(path: Path) -> Dict[str, Any]:
+    if not path.exists() or path.is_symlink():
+        return {}
+    try:
+        fd = open_private_file(path, os.O_RDONLY, 0o600)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_session_context(
+    data_dir: Path,
+    *,
+    conversation_id: str,
+    workspace_paths: Optional[List[str]] = None,
+    cwd: str = "",
+) -> None:
+    """Record the latest Antigravity conversation context (called by PreInvocation hook)."""
+    conv = (conversation_id or "").strip()
+    if not conv:
+        return
+    safe_dir = _ensure_private_dir(data_dir)
+    lock_path = safe_dir / "rooms.lock"
+    ctx_path = safe_dir / "session_context.json"
+    now = time.time()
+
+    with cross_process_lock(lock_path):
+        state = _read_json_safe(ctx_path)
+        by_workspace = state.get("by_workspace")
+        if not isinstance(by_workspace, dict):
+            by_workspace = {}
+        norm_workspaces: List[str] = []
+        for raw_ws in list(workspace_paths or []) + ([cwd] if cwd else []):
+            if isinstance(raw_ws, str) and raw_ws.strip():
+                try:
+                    norm = str(Path(raw_ws).expanduser().resolve())
+                except OSError:
+                    norm = raw_ws.strip()
+                norm_workspaces.append(norm)
+
+        # Debounce redundant disk writes within 2s when the active conversation & workspaces are unchanged
+        prev_conv = state.get("last_conversation_id")
+        prev_ts = float(state.get("updated_at") or 0)
+        if (
+            prev_conv == conv
+            and (now - prev_ts) < 2.0
+            and all(
+                isinstance(by_workspace.get(w), dict) and by_workspace[w].get("conversation_id") == conv
+                for w in norm_workspaces
+            )
+        ):
+            return
+
+        entry = {"conversation_id": conv, "updated_at": now}
+        for norm in norm_workspaces:
+            by_workspace[norm] = entry
+        # Bound map size
+        if len(by_workspace) > 40:
+            sorted_items = sorted(
+                by_workspace.items(),
+                key=lambda kv: float(kv[1].get("updated_at", 0)) if isinstance(kv[1], dict) else 0.0,
+                reverse=True,
+            )
+            by_workspace = dict(sorted_items[:30])
+
+        _write_json_atomic(
+            ctx_path,
+            {
+                "last_conversation_id": conv,
+                "updated_at": now,
+                "by_workspace": by_workspace,
+            },
+        )
+
+
+def lookup_active_room_for_conversation(data_dir: Path, conversation_id: str) -> Optional[str]:
+    """Fast cross-process lookup used by PostToolUse hook to route events to the bound started room."""
+    conv = (conversation_id or "").strip()
+    if not conv:
+        return None
+    safe_dir = _ensure_private_dir(data_dir)
+    lock_path = safe_dir / "rooms.lock"
+    reg_path = safe_dir / "rooms.json"
+    with cross_process_lock(lock_path):
+        reg = _read_json_safe(reg_path)
+        by_conv = reg.get("active_by_conversation")
+        if not isinstance(by_conv, dict):
+            return None
+        room_id = by_conv.get(conv)
+        if not isinstance(room_id, str) or not SAFE_ROOM_ID_RE.match(room_id):
+            return None
+        rooms = reg.get("rooms")
+        if not isinstance(rooms, dict):
+            return None
+        room = rooms.get(room_id)
+        if not isinstance(room, dict):
+            return None
+        if room.get("conversation_id") != conv:
+            return None
+        # Only capture Antigravity tool calls into a room where Codex collaboration actually started
+        if not (room.get("started") or room.get("thread_id")):
+            return None
+        return room_id
+
+
+def validate_room_id(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("room_id must be a non-empty string.")
+    val = raw.strip()
+    if not SAFE_ROOM_ID_RE.match(val):
+        raise ValueError("room_id contains invalid characters.")
+    return val
+
+
+class RoomManager:
+    """Manages isolated Agent Room instances, their EventStores, and session bindings."""
+
+    def __init__(self, data_dir: Path, *, maxlen: int = DEFAULT_MAX_EVENTS) -> None:
+        self.data_dir = _ensure_private_dir(data_dir)
+        self.rooms_dir = _ensure_private_dir(self.data_dir / "rooms")
+        self.registry_path = self.data_dir / "rooms.json"
+        self.context_path = self.data_dir / "session_context.json"
+        self.lock_path = self.data_dir / "rooms.lock"
+        self.maxlen = maxlen
+        self._lock = threading.Lock()
+        self._stores: Dict[str, EventStore] = {}
+        self._maybe_migrate_legacy_events()
+
+    def _maybe_migrate_legacy_events(self) -> None:
+        """One-time migration of pre-v0.3 single-file events.jsonl into a proper Room."""
+        legacy_path = self.data_dir / "events.jsonl"
+        if self.registry_path.exists() or not legacy_path.exists() or legacy_path.is_symlink():
+            return
+        with cross_process_lock(self.lock_path):
+            if self.registry_path.exists() or not legacy_path.exists() or legacy_path.is_symlink():
+                return
+            try:
+                st = legacy_path.lstat()
+                if st.st_size == 0:
+                    return
+                fd = open_private_file(legacy_path, os.O_RDONLY, 0o600)
+                with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+                    raw_lines = fh.read().splitlines()
+            except OSError:
+                return
+
+            kept: List[Dict[str, Any]] = []
+            thread_id: Optional[str] = None
+            workspace_str = ""
+            conv_prefixes = set()
+            for line in raw_lines:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                if not ev.get("uid"):
+                    ev["uid"] = "leg-" + uuid.uuid4().hex[:12]
+                turn_str = str(ev.get("turn") or "")
+                m_conv = re.match(r"^对话\s+([0-9a-fA-F-]{6,12})", turn_str)
+                if m_conv:
+                    conv_prefixes.add(m_conv.group(1).lower())
+                meta = ev.get("meta") if isinstance(ev.get("meta"), dict) else {}
+                if isinstance(meta.get("thread_id"), str) and meta["thread_id"]:
+                    thread_id = meta["thread_id"]
+                detail_str = str(ev.get("detail") or "")
+                if ev.get("kind") == "状态" and "已连接" in str(ev.get("title") or ""):
+                    for dline in detail_str.splitlines():
+                        if dline.startswith("thread_id:"):
+                            thread_id = dline.split(":", 1)[1].strip() or thread_id
+                        elif dline.startswith("workspace:"):
+                            workspace_str = dline.split(":", 1)[1].strip() or workspace_str
+                kept.append(ev)
+
+            if not kept:
+                return
+
+            # Bind migrated room to the matching conversation_id from session_context if available
+            ctx = _read_json_safe(self.context_path)
+            conv_id = ""
+            last_cid = str(ctx.get("last_conversation_id") or "").strip()
+            if last_cid:
+                if not conv_prefixes or any(last_cid.lower().startswith(p) for p in conv_prefixes):
+                    conv_id = last_cid
+
+            room_id = "rm-legacy"
+            title = Path(workspace_str).name if workspace_str else "历史协作记录"
+            now = _now_iso()
+
+            dest_path = self.rooms_dir / f"{room_id}.jsonl"
+            dest_fd = open_private_file(dest_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            fh_dest = None
+            try:
+                fh_dest = os.fdopen(dest_fd, "w", encoding="utf-8")
+            except Exception:
+                os.close(dest_fd)
+                raise
+            with fh_dest:
+                for ev in kept[-self.maxlen :]:
+                    fh_dest.write(json.dumps(ev, ensure_ascii=False) + "\n")
+                fh_dest.flush()
+
+            reg = {
+                "rooms": {
+                    room_id: {
+                        "room_id": room_id,
+                        "title": title,
+                        "workspace": workspace_str,
+                        "conversation_id": conv_id,
+                        "thread_id": thread_id,
+                        "started": True,
+                        "created_at": str(kept[0].get("time") or now),
+                        "updated_at": str(kept[-1].get("time") or now),
+                    }
+                },
+                "active_by_conversation": ({conv_id: room_id} if conv_id else {}),
+                "focused_room_id": room_id,
+            }
+            self._save_registry_locked(reg)
+            try:
+                os.replace(str(legacy_path), str(self.data_dir / "events.jsonl.migrated"))
+            except OSError:
+                pass
+
+    def _load_registry_locked(self) -> Dict[str, Any]:
+        reg = _read_json_safe(self.registry_path)
+        rooms = reg.get("rooms")
+        if not isinstance(rooms, dict):
+            rooms = {}
+        active_by_conv = reg.get("active_by_conversation")
+        if not isinstance(active_by_conv, dict):
+            active_by_conv = {}
+        focused = reg.get("focused_room_id")
+        if not isinstance(focused, str) or focused not in rooms:
+            focused = None
+        return {
+            "rooms": rooms,
+            "active_by_conversation": active_by_conv,
+            "focused_room_id": focused,
+        }
+
+    def _save_registry_locked(self, reg: Dict[str, Any]) -> None:
+        # Prune oldest rooms if above MAX_ROOMS
+        rooms = reg["rooms"]
+        if len(rooms) > MAX_ROOMS:
+            ordered = sorted(
+                rooms.items(),
+                key=lambda kv: str(kv[1].get("updated_at", "")),
+                reverse=True,
+            )
+            keep_ids = {k for k, _ in ordered[:MAX_ROOMS]}
+            for rid in list(rooms.keys()):
+                if rid not in keep_ids:
+                    del rooms[rid]
+                    self._remove_room_files(rid)
+                    self._stores.pop(rid, None)
+            reg["active_by_conversation"] = {
+                c: r for c, r in reg["active_by_conversation"].items() if r in keep_ids
+            }
+            if reg.get("focused_room_id") not in keep_ids:
+                reg["focused_room_id"] = ordered[0][0] if ordered else None
+        _write_json_atomic(self.registry_path, reg)
+
+    def _remove_room_files(self, room_id: str) -> None:
+        for suffix in (".jsonl", ".lock"):
+            path = self.rooms_dir / f"{room_id}{suffix}"
+            try:
+                if path.exists() or path.is_symlink():
+                    path.unlink()
+            except OSError:
+                pass
+
+    def resolve_conversation_id(self, workspace: Optional[Path] = None) -> str:
+        """Read current Antigravity conversationId captured by PreInvocation hook."""
+        with cross_process_lock(self.lock_path):
+            ctx = _read_json_safe(self.context_path)
+        now = time.time()
+        by_ws = ctx.get("by_workspace")
+        ws_str = str(workspace) if workspace is not None else ""
+        if ws_str and isinstance(by_ws, dict):
+            entry = by_ws.get(ws_str)
+            if isinstance(entry, dict):
+                ts = float(entry.get("updated_at") or 0)
+                cid = entry.get("conversation_id")
+                if isinstance(cid, str) and cid and (now - ts) <= SESSION_CONTEXT_TTL_SECONDS:
+                    return cid
+        ts = float(ctx.get("updated_at") or 0)
+        last_cid = ctx.get("last_conversation_id")
+        if isinstance(last_cid, str) and last_cid and (now - ts) <= SESSION_CONTEXT_TTL_SECONDS:
+            # Never borrow another workspace's active conversation when an explicit workspace didn't match
+            if ws_str and isinstance(by_ws, dict) and by_ws:
+                last_belongs_elsewhere = any(
+                    k != ws_str and isinstance(v, dict) and v.get("conversation_id") == last_cid
+                    for k, v in by_ws.items()
+                )
+                if last_belongs_elsewhere:
+                    return ""
+            return last_cid
+        return ""
+
+    def pop_pending_call_context(
+        self,
+        tool_name: str,
+        arguments: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        return pop_pending_call_context(self.data_dir, tool_name=tool_name, arguments=arguments)
+
+    def get_store(self, room_id: str) -> EventStore:
+        rid = validate_room_id(room_id)
+        assert rid is not None
+        with self._lock:
+            store = self._stores.get(rid)
+            if store is None:
+                store = EventStore(
+                    data_dir=self.rooms_dir,
+                    maxlen=self.maxlen,
+                    file_name=f"{rid}.jsonl",
+                    lock_name=f"{rid}.lock",
+                )
+                self._stores[rid] = store
+            return store
+
+    def get_room(self, room_id: str) -> Optional[Dict[str, Any]]:
+        rid = validate_room_id(room_id)
+        assert rid is not None
+        with cross_process_lock(self.lock_path):
+            reg = self._load_registry_locked()
+            room = reg["rooms"].get(rid)
+            return dict(room) if isinstance(room, dict) else None
+
+    def count_rooms(self) -> int:
+        with cross_process_lock(self.lock_path):
+            reg = self._load_registry_locked()
+            return len(reg["rooms"])
+
+    def resolve_workspace_for_conversation(self, conversation_id: Optional[str] = None) -> Optional[Path]:
+        """Find the most recent workspace path associated with a conversation."""
+        conv = (conversation_id or "").strip()
+        with cross_process_lock(self.lock_path):
+            ctx = _read_json_safe(self.context_path)
+            reg = self._load_registry_locked()
+
+        best_ws = ""
+        best_ts = -1.0
+        by_ws = ctx.get("by_workspace")
+        if isinstance(by_ws, dict):
+            for ws_key, entry in by_ws.items():
+                if not isinstance(ws_key, str) or not ws_key.strip() or not isinstance(entry, dict):
+                    continue
+                if conv and entry.get("conversation_id") != conv:
+                    continue
+                ts = float(entry.get("updated_at") or 0)
+                if ts > best_ts:
+                    best_ts = ts
+                    best_ws = ws_key.strip()
+
+        if not best_ws:
+            candidates = list(reg["rooms"].values())
+            if conv:
+                same_conv = [m for m in candidates if m.get("conversation_id") == conv and m.get("workspace")]
+                if same_conv:
+                    candidates = same_conv
+            candidates.sort(key=lambda m: str(m.get("updated_at", "")), reverse=True)
+            for m in candidates:
+                ws_val = str(m.get("workspace") or "").strip()
+                if ws_val:
+                    best_ws = ws_val
+                    break
+
+        if not best_ws:
+            return None
+        try:
+            p = Path(best_ws).expanduser().resolve(strict=True)
+            return p if p.is_dir() else None
+        except OSError:
+            return None
+
+    def resolve_or_create_room(
+        self,
+        *,
+        workspace: Optional[Path] = None,
+        room_id: Optional[str] = None,
+        room_title: Optional[str] = None,
+        thread_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        new_room: bool = False,
+        mode: str = "review",
+        started: bool = True,
+    ) -> Tuple[Dict[str, Any], EventStore]:
+        """Resolve an existing room or create a new isolated room.
+
+        Default A policy:
+        - Explicit `room_id` always selects that room.
+        - `new_room=True` always creates a fresh room bound to `conversation_id`.
+        - Existing `thread_id` reuses the room owning that thread.
+        - Otherwise, if `conversation_id` already has an active room (and no different
+          `room_title` was requested), reuse that session's room so 1 Antigravity
+          conversation defaults to 1 clean room.
+        """
+        explicit_rid = validate_room_id(room_id)
+        clean_title = (room_title or "").strip()[:80]
+        conv = (conversation_id or "").strip()
+        ws_str = str(workspace) if workspace is not None else ""
+        now = _now_iso()
+
+        with cross_process_lock(self.lock_path):
+            reg = self._load_registry_locked()
+            rooms = reg["rooms"]
+            active_by_conv = reg["active_by_conversation"]
+            chosen_id: Optional[str] = None
+
+            if explicit_rid is not None:
+                if explicit_rid not in rooms:
+                    raise ValueError(f"Unknown room_id: {explicit_rid}")
+                chosen_id = explicit_rid
+            elif not new_room:
+                if thread_id:
+                    for rid, meta in rooms.items():
+                        if meta.get("thread_id") == thread_id:
+                            chosen_id = rid
+                            break
+                if chosen_id is None and conv:
+                    candidate_id = active_by_conv.get(conv)
+                    if candidate_id and candidate_id in rooms:
+                        cand = rooms[candidate_id]
+                        # If caller explicitly named a DIFFERENT room_title, spawn a new room
+                        if clean_title and cand.get("title") != clean_title:
+                            chosen_id = None
+                        elif not ws_str or cand.get("workspace") == ws_str or not cand.get("workspace"):
+                            chosen_id = candidate_id
+                    if chosen_id is None and clean_title:
+                        for rid, meta in rooms.items():
+                            if meta.get("conversation_id") == conv and meta.get("title") == clean_title:
+                                chosen_id = rid
+                                break
+
+            if chosen_id is None:
+                chosen_id = "rm-" + uuid.uuid4().hex[:8]
+                # Generate concise, collision-free human-readable title
+                if clean_title:
+                    title = clean_title
+                else:
+                    scope_rooms = [
+                        m for m in rooms.values()
+                        if (not conv or m.get("conversation_id") == conv)
+                    ]
+                    existing_titles = {str(m.get("title") or "") for m in scope_rooms}
+                    base_name = (workspace.name if workspace is not None and workspace.name else "") or "Agent Room"
+                    if base_name not in existing_titles:
+                        title = base_name
+                    else:
+                        idx = 2
+                        while f"{base_name} #{idx}" in existing_titles:
+                            idx += 1
+                        title = f"{base_name} #{idx}"
+
+                rooms[chosen_id] = {
+                    "room_id": chosen_id,
+                    "title": title,
+                    "workspace": ws_str,
+                    "conversation_id": conv,
+                    "thread_id": thread_id,
+                    "started": bool(started or thread_id),
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            else:
+                meta = rooms[chosen_id]
+                meta["updated_at"] = now
+                if clean_title:
+                    meta["title"] = clean_title
+                if ws_str and not meta.get("workspace"):
+                    meta["workspace"] = ws_str
+                if thread_id and not meta.get("thread_id"):
+                    meta["thread_id"] = thread_id
+                if started or thread_id:
+                    meta["started"] = True
+                if conv and not meta.get("conversation_id"):
+                    meta["conversation_id"] = conv
+
+            if conv:
+                active_by_conv[conv] = chosen_id
+            reg["focused_room_id"] = chosen_id
+            self._save_registry_locked(reg)
+            room_meta = dict(rooms[chosen_id])
+
+        return room_meta, self.get_store(room_meta["room_id"])
+
+    def bind_thread(self, room_id: str, thread_id: str) -> None:
+        rid = validate_room_id(room_id)
+        if not rid or not thread_id:
+            return
+        with cross_process_lock(self.lock_path):
+            reg = self._load_registry_locked()
+            meta = reg["rooms"].get(rid)
+            if isinstance(meta, dict):
+                meta["thread_id"] = thread_id
+                meta["started"] = True
+                meta["updated_at"] = _now_iso()
+                self._save_registry_locked(reg)
+
+    def touch_room(self, room_id: str, conversation_id: Optional[str] = None) -> None:
+        rid = validate_room_id(room_id)
+        if not rid:
+            return
+        with cross_process_lock(self.lock_path):
+            reg = self._load_registry_locked()
+            meta = reg["rooms"].get(rid)
+            if isinstance(meta, dict):
+                meta["updated_at"] = _now_iso()
+                reg["focused_room_id"] = rid
+                if conversation_id:
+                    reg["active_by_conversation"][conversation_id] = rid
+                self._save_registry_locked(reg)
+
+    def resolve_panel_view(
+        self,
+        *,
+        room_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        scope: str = "session",
+    ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Determine the focused room and stably ordered visible room list for a given scope."""
+        explicit_rid = validate_room_id(room_id) if room_id else None
+        conv = (conversation_id or "").strip()
+
+        with cross_process_lock(self.lock_path):
+            reg = self._load_registry_locked()
+            rooms = reg["rooms"]
+            active_by_conv = reg["active_by_conversation"]
+
+            if scope == "all":
+                # Explicit all-rooms view (used only by explicit CLI/API queries, never by sidecar pane)
+                visible = sorted(
+                    (dict(m) for m in rooms.values()),
+                    key=lambda m: (str(m.get("created_at", "")), str(m.get("room_id", ""))),
+                    reverse=True,
+                )
+            elif not conv:
+                # Strict session isolation: never leak rooms from other conversations when conv is unknown
+                if explicit_rid and explicit_rid in rooms:
+                    visible = [dict(rooms[explicit_rid])]
+                else:
+                    visible = []
+            else:
+                # Session view: strictly ONLY rooms belonging to this conversation (oldest -> newest)
+                visible = sorted(
+                    (dict(m) for m in rooms.values() if m.get("conversation_id") == conv),
+                    key=lambda m: (str(m.get("created_at", "")), str(m.get("room_id", ""))),
+                )
+                if explicit_rid and explicit_rid in rooms and rooms[explicit_rid].get("conversation_id") == conv:
+                    if not any(m["room_id"] == explicit_rid for m in visible):
+                        visible.append(dict(rooms[explicit_rid]))
+
+            selected: Optional[Dict[str, Any]] = None
+            if explicit_rid and explicit_rid in rooms:
+                if scope == "all" or not conv or rooms[explicit_rid].get("conversation_id") == conv:
+                    selected = dict(rooms[explicit_rid])
+            if selected is None and conv and scope != "all":
+                active_id = active_by_conv.get(conv)
+                if active_id and active_id in rooms and rooms[active_id].get("conversation_id") == conv:
+                    selected = dict(rooms[active_id])
+                elif visible:
+                    selected = visible[-1]
+            elif selected is None and scope == "all":
+                focused_id = reg.get("focused_room_id")
+                if focused_id and focused_id in rooms:
+                    selected = dict(rooms[focused_id])
+                elif visible:
+                    selected = visible[0]
+            elif selected is None and visible:
+                selected = visible[-1]
+
+            return selected, visible
+
+    def list_rooms(self, *, conversation_id: Optional[str] = None, scope: str = "session") -> List[Dict[str, Any]]:
+        _, visible = self.resolve_panel_view(conversation_id=conversation_id, scope=scope)
+        return visible
+
+    def delete_room(self, room_id: str) -> bool:
+        rid = validate_room_id(room_id)
+        if not rid:
+            return False
+        with cross_process_lock(self.lock_path):
+            reg = self._load_registry_locked()
+            if rid not in reg["rooms"]:
+                return False
+            del reg["rooms"][rid]
+            reg["active_by_conversation"] = {
+                c: r for c, r in reg["active_by_conversation"].items() if r != rid
+            }
+            if reg.get("focused_room_id") == rid:
+                remaining = sorted(
+                    reg["rooms"].values(),
+                    key=lambda m: str(m.get("updated_at", "")),
+                    reverse=True,
+                )
+                reg["focused_room_id"] = remaining[0]["room_id"] if remaining else None
+            self._save_registry_locked(reg)
+        with self._lock:
+            self._stores.pop(rid, None)
+        self._remove_room_files(rid)
+        return True

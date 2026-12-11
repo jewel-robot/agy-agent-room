@@ -1,0 +1,12 @@
+{
+  "name": "agent-room",
+  "displayName": "Agent Room",
+  "version": "0.3.0",
+  "description": "Collaborate with local Codex CLI inside Antigravity using shared resumable threads, dual-review workflows, automatic tool activity capture, and a live side-pane monitor.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "用 agent-collab 对当前项目做一次只读代码审查并给出风险清单",
+    "先拟定方案，再让 Codex review，修订后由 Codex 实施并帮我复核 diff",
+    "打开 Agent Room 实时协作面板，查看会话状态与工具执行记录"
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "agent-room-activity": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook_context.py",
+        "timeout": 3
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "agent_.*|room_report|call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/hook_pretool.py",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/hook_report.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

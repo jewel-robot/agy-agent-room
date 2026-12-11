@@ -1,0 +1,1941 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Room</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg-page: var(--background, var(--color-background-primary, #ffffff));
+  --bg-surface: var(--card, var(--color-background-secondary, #f8f9fa));
+  --bg-subtle: var(--muted, var(--color-background-tertiary, #f1f3f5));
+  --bg-inline-code: rgba(175, 184, 193, 0.22);
+  --bg-code: var(--card, var(--color-background-secondary, #f6f8fa));
+  --fg-1: var(--foreground, var(--color-text-primary, #24292f));
+  --fg-2: var(--secondary-foreground, var(--color-text-secondary, #57606a));
+  --fg-3: var(--muted-foreground, var(--color-text-tertiary, #8c959f));
+  --tool-fg: #6b7280;
+  --tool-fg-hover: #374151;
+  --line: var(--border, var(--color-border-primary, #e6e9ed));
+  --border-subtle: rgba(208, 215, 222, 0.55);
+  --border-strong: var(--color-border-secondary, #d0d7de);
+  --link-fg: var(--primary, var(--color-text-info, #0969da));
+  --cmd-verb: #b4690e;
+  --warn-fg: var(--color-text-warning, #9a6700);
+  --err-fg: var(--color-text-danger, #cf222e);
+  --err-bg: var(--color-background-danger, rgba(207, 34, 46, 0.08));
+  --av-surface: #f4f6f8;
+  --agent-ink: #111827;
+  --font-ui: var(--font-family, var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif));
+  --font-mono: var(--editor-font-family, ui-monospace, "SFMono-Regular", "Cascadia Code", "JetBrains Mono", Consolas, monospace);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg-page: var(--background, var(--color-background-primary, #14171a));
+    --bg-surface: var(--card, var(--color-background-secondary, #1b2024));
+    --bg-subtle: var(--muted, var(--color-background-tertiary, #22282e));
+    --bg-inline-code: rgba(110, 118, 129, 0.28);
+    --bg-code: var(--card, var(--color-background-secondary, #181c20));
+    --fg-1: var(--foreground, var(--color-text-primary, #e2e8f0));
+    --fg-2: var(--secondary-foreground, var(--color-text-secondary, #94a3b8));
+    --fg-3: var(--muted-foreground, var(--color-text-tertiary, #6e7681));
+    --tool-fg: #8b949e;
+    --tool-fg-hover: #c9d1d9;
+    --line: var(--border, var(--color-border-primary, #2a3139));
+    --border-subtle: rgba(48, 54, 61, 0.65);
+    --border-strong: var(--color-border-secondary, #3d4651);
+    --link-fg: var(--primary, var(--color-text-info, #60a5fa));
+    --cmd-verb: #e3a857;
+    --warn-fg: var(--color-text-warning, #e3b341);
+    --err-fg: var(--color-text-danger, #f85149);
+    --err-bg: var(--color-background-danger, rgba(248, 81, 73, 0.14));
+    --av-surface: #21262d;
+    --agent-ink: #f0f6fc;
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-page: var(--background, var(--color-background-primary, #14171a));
+  --bg-surface: var(--card, var(--color-background-secondary, #1b2024));
+  --bg-subtle: var(--muted, var(--color-background-tertiary, #22282e));
+  --bg-inline-code: rgba(110, 118, 129, 0.28);
+  --bg-code: var(--card, var(--color-background-secondary, #181c20));
+  --fg-1: var(--foreground, var(--color-text-primary, #e2e8f0));
+  --fg-2: var(--secondary-foreground, var(--color-text-secondary, #94a3b8));
+  --fg-3: var(--muted-foreground, var(--color-text-tertiary, #6e7681));
+  --tool-fg: #8b949e;
+  --tool-fg-hover: #c9d1d9;
+  --line: var(--border, var(--color-border-primary, #2a3139));
+  --border-subtle: rgba(48, 54, 61, 0.65);
+  --border-strong: var(--color-border-secondary, #3d4651);
+  --link-fg: var(--primary, var(--color-text-info, #60a5fa));
+  --cmd-verb: #e3a857;
+  --warn-fg: var(--color-text-warning, #e3b341);
+  --err-fg: var(--color-text-danger, #f85149);
+  --err-bg: var(--color-background-danger, rgba(248, 81, 73, 0.14));
+  --av-surface: #21262d;
+  --agent-ink: #f0f6fc;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg-page);
+  color: var(--fg-1);
+  font: 14px/1.72 var(--font-ui);
+  letter-spacing: 0.005em;
+  -webkit-font-smoothing: antialiased;
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+}
+
+.btn {
+  appearance: none;
+  font: 500 12px/1 var(--font-ui);
+  color: var(--fg-2);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 6px 10px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.btn:hover { background: var(--bg-subtle); color: var(--fg-1); border-color: var(--border-strong); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn.danger { color: var(--err-fg); border-color: var(--err-fg); background: var(--err-bg); }
+.btn.danger:hover { opacity: 0.88; }
+
+/* ---- Minimal Multi-Room Tab Strip ---- */
+.room-tabs {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: var(--bg-page);
+  border-bottom: 1px solid var(--line);
+  padding: 0 14px 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.room-tabs-list {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex: 1;
+  min-width: 0;
+}
+.room-tabs-list::-webkit-scrollbar { display: none; }
+.room-tab {
+  appearance: none;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 9px 2px 7px;
+  font: 500 13px/1.3 var(--font-ui);
+  color: var(--tool-fg);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: color 0.12s ease, border-color 0.12s ease;
+}
+.room-tab:hover { color: var(--fg-1); }
+.room-tab.active {
+  color: var(--fg-1);
+  font-weight: 600;
+  border-bottom-color: var(--fg-1);
+}
+.room-tab-state {
+  font-weight: 400;
+  font-size: 11.5px;
+  color: var(--tool-fg);
+  margin-left: 4px;
+}
+.room-add-btn {
+  appearance: none;
+  background: none;
+  border: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  padding: 0;
+  margin-left: -4px;
+  color: var(--tool-fg);
+  cursor: pointer;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.room-add-btn:hover { background: var(--bg-subtle); color: var(--fg-1); }
+.room-add-btn:disabled { opacity: 0.4; cursor: default; }
+
+/* ---- Main Chat Stream ---- */
+.stream {
+  flex: 1;
+  padding: 18px 20px 80px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.stream.is-empty {
+  display: none;
+}
+.empty-room {
+  flex: 1;
+  min-height: 76vh;
+  padding: 32px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+.empty-icons {
+  display: inline-flex;
+  align-items: center;
+  margin-bottom: 14px;
+}
+.empty-av {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background: var(--av-surface);
+  border: 2px solid var(--bg-page);
+  box-shadow: 0 0 0 1px var(--line);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.empty-av.cx {
+  margin-left: -10px;
+  color: var(--agent-ink);
+}
+.empty-room h2 {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--fg-1);
+  margin: 0 0 6px;
+  letter-spacing: -0.01em;
+}
+.empty-room p {
+  font-size: 13px;
+  line-height: 1.6;
+  margin: 0;
+  color: var(--fg-3);
+}
+
+/* ---- Full-width Borderless Bot Message (matches Antigravity native prose) ---- */
+.chat-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.stream > .chat-msg.has-head:not(:first-child) {
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+.chat-msg.cont {
+  gap: 0;
+}
+.msg-head, .work-actor-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.bot-avatar {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--av-surface);
+  border: 1px solid var(--line);
+}
+.bot-avatar.cx { color: var(--agent-ink); }
+.bot-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg-1);
+  line-height: 1.2;
+}
+.msg-time {
+  font-size: 11.5px;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.msg-body {
+  font-size: 13.5px;
+  line-height: 1.72;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+.msg-body.collapsed {
+  max-height: 240px;
+  overflow: hidden;
+  mask-image: linear-gradient(to bottom, #000 72%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 72%, transparent 100%);
+}
+.expand-btn {
+  align-self: flex-start;
+  margin-top: 2px;
+  border: none;
+  background: none;
+  padding: 2px 0;
+  font: 500 12.5px/1.4 var(--font-ui);
+  color: var(--link-fg);
+  cursor: pointer;
+}
+.expand-btn:hover { text-decoration: underline; }
+
+/* ---- Editorial Native Markdown Typography ---- */
+.md h1, .md h2, .md h3, .md h4 {
+  margin: 20px 0 10px;
+  font-weight: 650;
+  line-height: 1.4;
+  color: var(--fg-1);
+  letter-spacing: -0.01em;
+}
+.md h1 { font-size: 17px; }
+.md h2 { font-size: 15px; }
+.md h3 { font-size: 14px; }
+.md h4 { font-size: 13.5px; color: var(--fg-2); }
+.md > :first-child { margin-top: 0; }
+.md > :last-child { margin-bottom: 0; }
+.md p { margin: 0 0 11px; }
+.md ul, .md ol { margin: 6px 0 14px; padding-left: 0; list-style: none; }
+.md li {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 6px;
+  align-items: baseline;
+  margin: 0 0 13px;
+}
+.md li:last-child { margin-bottom: 0; }
+.md .li-marker {
+  color: var(--fg-3);
+  font-size: 13px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.md .li-content { min-width: 0; }
+.md .li-content > p { margin: 0 0 6px; }
+.md .li-content > p:last-child { margin-bottom: 0; }
+.md .li-content > ul, .md .li-content > ol { margin: 6px 0 4px; padding-left: 4px; }
+.md .md-line { display: block; }
+.md .md-line + .md-line { margin-top: 5px; }
+.md strong { font-weight: 600; color: var(--fg-1); }
+.md blockquote {
+  margin: 10px 0 12px;
+  padding: 2px 12px;
+  border-left: 2.5px solid var(--border-strong);
+  color: var(--fg-2);
+}
+.md hr {
+  border: none;
+  border-top: 1px solid var(--line);
+  margin: 16px 0;
+}
+.md code.inline {
+  font: 0.86em/1.4 var(--font-mono);
+  background: var(--bg-inline-code);
+  padding: 0.12em 0.38em;
+  border-radius: 4px;
+  color: var(--fg-1);
+}
+.md a.md-link,
+.md a.md-file-link {
+  color: var(--link-fg);
+  text-decoration: none;
+  cursor: pointer;
+}
+.md a.md-link:hover,
+.md a.md-file-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md a.md-file-link {
+  font: 0.92em/1.45 var(--font-mono);
+}
+.md pre.code-block {
+  position: relative;
+  margin: 10px 0 14px;
+  padding: 12px 14px;
+  background: var(--bg-code);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font: 12.5px/1.6 var(--font-mono);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.md table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 10px 0 14px;
+  font-size: 13px;
+}
+.md th, .md td {
+  border: 1px solid var(--line);
+  padding: 7px 11px;
+  text-align: left;
+  vertical-align: top;
+}
+.md th {
+  background: var(--bg-surface);
+  font-weight: 600;
+}
+
+/* ---- Antigravity-Style Gray Collapsible Tool Tree ---- */
+.work-group {
+  margin-left: 0;
+}
+.work-group.has-head {
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+.work-group.has-head > .work-actor-head {
+  margin-bottom: 6px;
+}
+
+details.ag-tree > summary,
+details.ag-cat > summary,
+details.ag-step > summary {
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--tool-fg);
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 2px 0;
+  transition: color 0.12s ease;
+}
+details.ag-tree > summary::-webkit-details-marker,
+details.ag-cat > summary::-webkit-details-marker,
+details.ag-step > summary::-webkit-details-marker { display: none; }
+
+details.ag-tree > summary:hover,
+details.ag-cat > summary:hover,
+details.ag-step > summary:hover {
+  color: var(--tool-fg-hover);
+}
+
+.chev {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: var(--tool-fg);
+  transition: transform 0.14s ease;
+  flex-shrink: 0;
+}
+details[open] > summary > .chev {
+  transform: rotate(90deg);
+}
+
+.ag-tree-body {
+  padding-left: 16px;
+  margin-top: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ag-cat-body {
+  padding-left: 16px;
+  margin-top: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ag-step-row { display: block; }
+.step-label { overflow-wrap: anywhere; }
+.step-shield {
+  display: inline-flex;
+  align-items: center;
+  color: var(--tool-fg);
+  margin: 0 1px;
+  flex-shrink: 0;
+}
+.step-exit {
+  color: var(--tool-fg);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+/* Split rounded terminal card (matches Antigravity screenshot!) */
+.term-card {
+  margin: 6px 0 10px;
+  background: var(--bg-page);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.term-cmd {
+  padding: 10px 14px;
+  background: var(--bg-page);
+  color: var(--fg-1);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.term-cwd { color: var(--tool-fg); }
+.term-verb { color: var(--cmd-verb); font-weight: 500; }
+.term-out {
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-surface);
+  color: var(--fg-1);
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 300px;
+  overflow: auto;
+  font: inherit;
+}
+
+/* Slim borderless notices (warnings / failures / cancellation only) */
+.sys-notice {
+  margin: 0;
+  padding: 2px 0;
+  font-size: 12.5px;
+  color: var(--tool-fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.sys-notice.warning { color: var(--warn-fg); }
+.sys-notice.failed, .sys-notice.cancelled { color: var(--err-fg); }
+
+/* ---- Floating Running Footer (clean text, no flashing dot) ---- */
+.live-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 15;
+  background: var(--bg-page);
+  border-top: 1px solid var(--line);
+  padding: 9px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.live-text {
+  font-size: 12.5px;
+  color: var(--tool-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 1;
+  min-width: 0;
+}
+.live-text strong { color: var(--fg-1); font-weight: 600; }
+</style>
+</head>
+<body>
+<!-- Shared official Antigravity brand gradient -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="agBrandGrad" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4285F4"/>
+      <stop offset="40%" stop-color="#34A853"/>
+      <stop offset="72%" stop-color="#FBBC05"/>
+      <stop offset="100%" stop-color="#EA4335"/>
+    </linearGradient>
+  </defs>
+</svg>
+
+<div class="app">
+  <nav id="roomTabs" class="room-tabs" aria-label="房间切换" hidden>
+    <div id="roomTabsList" class="room-tabs-list"></div>
+  </nav>
+  <main id="stream" class="stream" aria-live="polite"></main>
+  <div id="emptyRoom" class="empty-room">
+    <div class="empty-icons" aria-hidden="true">
+      <span id="emptyAgAv" class="empty-av ag"></span>
+      <span id="emptyCxAv" class="empty-av cx"></span>
+    </div>
+    <h2>Antigravity &amp; Codex</h2>
+    <p>发起协作后，对话会显示在这里</p>
+  </div>
+
+  <footer id="liveBar" class="live-bar" hidden>
+    <span id="liveText" class="live-text"></span>
+    <button id="cancelBtn" class="btn danger" type="button">中止</button>
+  </footer>
+</div>
+
+<script>
+// ---- Pure testable helpers (snapshot state machine + Markdown parser + tool categorization) ----
+function decideSnapshotUpdate(current, snap) {
+  if (!snap || typeof snap !== 'object') return { accept: false, reason: 'invalid' };
+  const curRoom = current.roomId || null;
+  const snapRoom = 'room_id' in snap ? (snap.room_id || null) : curRoom;
+  const snapEpoch = typeof snap.epoch === 'number' ? snap.epoch : current.epoch;
+  const snapRev = typeof snap.rev === 'number' ? snap.rev : 0;
+
+  // Switching to a different room always resets the local view cleanly
+  if (curRoom !== null && snapRoom !== curRoom) {
+    return {
+      accept: true,
+      reset: true,
+      nextRoomId: snapRoom,
+      nextEpoch: snapEpoch,
+      nextRev: snapRev,
+      hasMore: Boolean(snap.has_more),
+    };
+  }
+
+  if (current.epoch !== null && snapEpoch !== null && snapEpoch < current.epoch) {
+    return { accept: false, reason: 'stale_epoch' };
+  }
+  const epochChanged = current.epoch !== null && snapEpoch !== null && snapEpoch > current.epoch;
+  const isInitial = current.epoch === null || (curRoom === null && snapRoom !== null);
+
+  if (!isInitial && !epochChanged && Boolean(snap.reset) && current.rev > 0) {
+    return { accept: false, reason: 'stale_same_epoch_reset' };
+  }
+
+  const isReset = isInitial || epochChanged || Boolean(snap.reset);
+  if (!isReset && current.epoch !== null && snapEpoch === current.epoch && snapRev < current.rev) {
+    return { accept: false, reason: 'stale_rev' };
+  }
+
+  const nextRev = isReset ? snapRev : Math.max(current.rev, snapRev);
+  return {
+    accept: true,
+    reset: isReset,
+    nextRoomId: snapRoom,
+    nextEpoch: snapEpoch,
+    nextRev,
+    hasMore: Boolean(snap.has_more),
+  };
+}
+
+function classifyToolCategory(rec) {
+  const kind = (rec.meta && rec.meta.tool_kind) || '';
+  const title = rec.title || '';
+  if (kind === 'command_execution' || kind === 'run_command' || title.includes('command_execution') || title.includes('run_command')) {
+    return { id: 'commands', label: 'Ran commands' };
+  }
+  if (kind === 'file_change' || kind === 'file_read' || title.includes('file_change') || title.includes('read_file') || title.includes('edit_file') || title.includes('write_file')) {
+    return { id: 'files', label: 'Files & edits' };
+  }
+  return { id: 'tools', label: 'Tool calls' };
+}
+
+function computeActiveWorkSeconds(steps, fallbackDurationSec) {
+  // Accumulate active intervals only (gaps > 90s between steps are user idle time, not work time!)
+  const intervals = [];
+  let sumToolDur = 0;
+  for (const rec of steps) {
+    const t0 = Date.parse(rec.time || '');
+    const t1 = Date.parse(rec.updated_at || rec.time || '');
+    if (!isNaN(t0)) {
+      const end = !isNaN(t1) && t1 >= t0 ? t1 : t0;
+      intervals.push([t0, end]);
+    }
+    if (rec.meta && typeof rec.meta.duration_seconds === 'number') {
+      sumToolDur += rec.meta.duration_seconds;
+    }
+  }
+  intervals.sort((a, b) => a[0] - b[0]);
+  let activeMs = 0;
+  if (intervals.length > 0) {
+    let curStart = intervals[0][0];
+    let curEnd = intervals[0][1];
+    for (let i = 1; i < intervals.length; i++) {
+      const [s, e] = intervals[i];
+      if (s - curEnd <= 90 * 1000) {
+        if (e > curEnd) curEnd = e;
+      } else {
+        activeMs += Math.max(0, curEnd - curStart);
+        curStart = s;
+        curEnd = e;
+      }
+    }
+    activeMs += Math.max(0, curEnd - curStart);
+  }
+  const best = Math.max(activeMs / 1000, sumToolDur);
+  if (best >= 1) return best;
+  if (typeof fallbackDurationSec === 'number' && fallbackDurationSec > 0) return fallbackDurationSec;
+  return best;
+}
+
+function formatWorkedLabel(seconds, isRunning) {
+  if (isRunning) {
+    if (typeof seconds === 'number' && seconds >= 1) {
+      if (seconds < 60) return `Working · ${Math.round(seconds)}s`;
+      return `Working · ${Math.round(seconds / 60)}m`;
+    }
+    return 'Working…';
+  }
+  if (typeof seconds !== 'number' || isNaN(seconds) || seconds < 1) {
+    return 'Worked for <1s';
+  }
+  if (seconds < 60) {
+    return `Worked for ${Math.round(seconds)}s`;
+  }
+  const mins = Math.max(1, Math.round(seconds / 60));
+  return `Worked for ${mins}m`;
+}
+
+function isNoiseToolEvent(rec) {
+  if (!rec || rec.kind !== '工具' || rec.actor !== 'Antigravity') return false;
+  const title = String(rec.title || '').toLowerCase();
+  const detail = String(rec.detail || '').toLowerCase();
+  const metaKind = String((rec.meta && rec.meta.tool_kind) || '').toLowerCase();
+  const noiseNames = ['update_focus', 'update_steps', 'manage_task', 'schedule', 'ask_question', 'list_plugin_accounts', 'manage_subagents', 'send_message'];
+  if (noiseNames.includes(metaKind)) return true;
+  for (const n of noiseNames) {
+    if (title.includes('· ' + n)) return true;
+  }
+  if (title.includes('call_mcp_tool') && (detail.includes('agent-room') || detail.includes('agent_turn') || detail.includes('agent_status') || detail.includes('agent_panel') || detail.includes('agent_cancel'))) {
+    return true;
+  }
+  if (title.includes('read_file') && (title.includes('/mcp/agent-room') || detail.includes('/mcp/agent-room') || title.includes('/plugins/agent-room/skills/'))) {
+    return true;
+  }
+  return false;
+}
+
+function classifyHref(rawHref) {
+  const href = String(rawHref || '').trim();
+  if (!href) return { kind: 'invalid' };
+  if (/^(?:javascript|vbscript|data):/i.test(href)) return { kind: 'blocked' };
+  if (/^https?:\/\//i.test(href)) return { kind: 'web', href };
+  if (/^file:\/\//i.test(href)) {
+    const clean = href.replace(/(?::\d+(?::\d+)?)?(?:#L\d+(?:-L?\d+)?)?$/, '');
+    return { kind: 'file', uri: clean, raw: href };
+  }
+  // Unix absolute path (/home/...) or Windows drive path (C:/... or D:\...)
+  if (/^\/[^\s]/.test(href) || /^[A-Za-z]:[\\/]/.test(href)) {
+    const stripped = href.replace(/:\d+(?::\d+)?$/, '').replace(/#L\d+(?:-L?\d+)?$/, '').replace(/\\/g, '/');
+    const uri = stripped.startsWith('/') ? 'file://' + encodeURI(stripped) : 'file:///' + encodeURI(stripped);
+    return { kind: 'file', uri, raw: href };
+  }
+  return { kind: 'relative', raw: href };
+}
+
+// Parse inline Markdown into a safe AST (supports code, links, bold, italic, strikethrough)
+function parseInlineMarkdown(text) {
+  const tokens = [];
+  let i = 0;
+  const s = String(text || '');
+  const len = s.length;
+
+  function pushText(t) {
+    if (!t) return;
+    if (tokens.length && tokens[tokens.length - 1].type === 'text') {
+      tokens[tokens.length - 1].text += t;
+    } else {
+      tokens.push({ type: 'text', text: t });
+    }
+  }
+
+  while (i < len) {
+    // Escaped punctuation
+    if (s[i] === '\\' && i + 1 < len && /[\\`*_{}[\]()#+\-.!~]/.test(s[i + 1])) {
+      pushText(s[i + 1]);
+      i += 2;
+      continue;
+    }
+    // Inline code `...`
+    if (s[i] === '`') {
+      const end = s.indexOf('`', i + 1);
+      if (end > i + 1) {
+        tokens.push({ type: 'code', text: s.slice(i + 1, end) });
+        i = end + 1;
+        continue;
+      }
+    }
+    // Markdown link [label](href)
+    if (s[i] === '[') {
+      let depth = 1;
+      let j = i + 1;
+      while (j < len && depth > 0) {
+        if (s[j] === '\\') { j += 2; continue; }
+        if (s[j] === '[') depth++;
+        else if (s[j] === ']') depth--;
+        j++;
+      }
+      if (depth === 0 && s[j] === '(') {
+        let pDepth = 1;
+        let k = j + 1;
+        while (k < len && pDepth > 0) {
+          if (s[k] === '\\') { k += 2; continue; }
+          if (s[k] === '(') pDepth++;
+          else if (s[k] === ')') pDepth--;
+          k++;
+        }
+        if (pDepth === 0) {
+          const label = s.slice(i + 1, j - 1);
+          const href = s.slice(j + 1, k - 1).trim();
+          tokens.push({ type: 'link', label, href, children: parseInlineMarkdown(label) });
+          i = k;
+          continue;
+        }
+      }
+    }
+    // Bold **...**
+    if (s[i] === '*' && s[i + 1] === '*') {
+      const end = s.indexOf('**', i + 2);
+      if (end > i + 2) {
+        tokens.push({ type: 'strong', children: parseInlineMarkdown(s.slice(i + 2, end)) });
+        i = end + 2;
+        continue;
+      }
+    }
+    // Strikethrough ~~...~~
+    if (s[i] === '~' && s[i + 1] === '~') {
+      const end = s.indexOf('~~', i + 2);
+      if (end > i + 2) {
+        tokens.push({ type: 'del', children: parseInlineMarkdown(s.slice(i + 2, end)) });
+        i = end + 2;
+        continue;
+      }
+    }
+    // Italic *...* (require non-space after opening *)
+    if (s[i] === '*' && s[i + 1] !== '*' && s[i + 1] !== ' ' && i + 1 < len) {
+      const end = s.indexOf('*', i + 1);
+      if (end > i + 1 && s[end - 1] !== ' ') {
+        tokens.push({ type: 'em', children: parseInlineMarkdown(s.slice(i + 1, end)) });
+        i = end + 1;
+        continue;
+      }
+    }
+    pushText(s[i]);
+    i++;
+  }
+  return tokens;
+}
+
+// Parse block-level Markdown into clean structured blocks (properly preserving ordered list numbers & indented continuations!)
+function parseMarkdownBlocks(text) {
+  const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+  const blocks = [];
+  let i = 0;
+
+  const isHeading = l => /^(#{1,4})\s+(.+)$/.test(l);
+  const isFence = l => /^\s*```/.test(l);
+  const isHr = l => /^\s*(?:---+|\*\*\*+|___+)\s*$/.test(l);
+  const isQuote = l => /^\s*>\s?/.test(l);
+  const isUl = l => /^(\s*)[-*+]\s+(.*)$/.exec(l);
+  const isOl = l => /^(\s*)(\d+)\.\s+(.*)$/.exec(l);
+  const isTableSep = l => /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(l);
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+
+    // Fenced code block
+    if (isFence(line)) {
+      const lang = line.trim().slice(3).trim();
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !isFence(lines[i])) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      blocks.push({ type: 'code', lang, text: codeLines.join('\n') });
+      continue;
+    }
+
+    // Horizontal rule
+    if (isHr(line)) {
+      blocks.push({ type: 'hr' });
+      i++;
+      continue;
+    }
+
+    // Heading
+    const hm = line.match(/^(#{1,4})\s+(.+)$/);
+    if (hm) {
+      blocks.push({ type: 'heading', level: hm[1].length, text: hm[2].trim() });
+      i++;
+      continue;
+    }
+
+    // Markdown table
+    if (line.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const splitRow = row => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+      const headers = splitRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+        rows.push(splitRow(lines[i]));
+        i++;
+      }
+      blocks.push({ type: 'table', headers, rows });
+      continue;
+    }
+
+    // Blockquote
+    if (isQuote(line)) {
+      const qLines = [];
+      while (i < lines.length && isQuote(lines[i])) {
+        qLines.push(lines[i].replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      blocks.push({ type: 'blockquote', blocks: parseMarkdownBlocks(qLines.join('\n')) });
+      continue;
+    }
+
+    // Ordered or unordered list (supports multi-line indented continuation lines & loose blank lines!)
+    const olFirst = isOl(line);
+    const ulFirst = !olFirst ? isUl(line) : null;
+    if (olFirst || ulFirst) {
+      const ordered = Boolean(olFirst);
+      const baseIndent = (olFirst || ulFirst)[1].length;
+      const items = [];
+
+      while (i < lines.length) {
+        const cur = lines[i];
+        const m = ordered ? isOl(cur) : isUl(cur);
+        if (!m || m[1].length !== baseIndent) break;
+
+        const value = ordered ? parseInt(m[2], 10) : null;
+        const itemLines = [ordered ? m[3] : m[2]];
+        i++;
+
+        // Consume continuation lines belonging to this list item (indented lines, sub-lists, or code blocks)
+        while (i < lines.length) {
+          const next = lines[i];
+          if (!next.trim()) {
+            // Peek ahead: if next non-empty line is same-level list item OR indented continuation, keep going
+            let p = i + 1;
+            while (p < lines.length && !lines[p].trim()) p++;
+            if (p >= lines.length) { i = p; break; }
+            const peek = lines[p];
+            const peekIndent = peek.match(/^(\s*)/)[1].length;
+            const peekSameItem = ordered ? isOl(peek) : isUl(peek);
+            if (peekSameItem && peekSameItem[1].length === baseIndent) {
+              i = p;
+              break;
+            }
+            if (peekIndent >= baseIndent + 2) {
+              itemLines.push('');
+              i++;
+              continue;
+            }
+            i = p;
+            break;
+          }
+          const nextIndent = next.match(/^(\s*)/)[1].length;
+          const nextSame = ordered ? isOl(next) : isUl(next);
+          if (nextSame && nextSame[1].length === baseIndent) break;
+          if (!ordered && isOl(next) && isOl(next)[1].length <= baseIndent) break;
+          if (ordered && isUl(next) && isUl(next)[1].length <= baseIndent) break;
+          if (isHeading(next) || isHr(next)) break;
+
+          if (nextIndent >= baseIndent + 2) {
+            itemLines.push(next.slice(Math.min(nextIndent, baseIndent + 2)));
+            i++;
+          } else {
+            // Soft-wrapped continuation line right under a list item without blank line
+            itemLines.push(next.trim());
+            i++;
+          }
+        }
+        items.push({ value, raw: itemLines.join('\n') });
+      }
+
+      blocks.push({
+        type: ordered ? 'ol' : 'ul',
+        start: ordered && items.length ? items[0].value : 1,
+        items,
+      });
+      continue;
+    }
+
+    // Regular paragraph
+    const pLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !isFence(lines[i]) &&
+      !isHeading(lines[i]) &&
+      !isHr(lines[i]) &&
+      !isQuote(lines[i]) &&
+      !isOl(lines[i]) &&
+      !isUl(lines[i]) &&
+      !(lines[i].includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1]))
+    ) {
+      pLines.push(lines[i]);
+      i++;
+    }
+    blocks.push({ type: 'paragraph', lines: pLines });
+  }
+  return blocks;
+}
+
+(() => {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+
+  const byId = id => document.getElementById(id);
+  const hasSidecar = typeof window.sidecar !== 'undefined' && Boolean(window.sidecar);
+
+  const httpToken = !hasSidecar && location.hash ? location.hash.slice(1) : '';
+  if (!hasSidecar && location.hash) {
+    try { history.replaceState(null, '', location.pathname + location.search); } catch {}
+  }
+
+  function syncHostTheme() {
+    try {
+      const probe = document.createElement('span');
+      probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background, #ffffff)';
+      document.documentElement.appendChild(probe);
+      const c = getComputedStyle(probe).color;
+      probe.remove();
+      const nums = (c.match(/[\d.]+/g) || []).map(Number);
+      if (nums.length < 3) return;
+      const scale = c.startsWith('color(') ? 1 : 255;
+      const [r, g, b] = nums.slice(0, 3).map(v => v / scale);
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      const theme = lum < 0.5 ? 'dark' : 'light';
+      if (document.documentElement.dataset.theme !== theme) {
+        document.documentElement.dataset.theme = theme;
+      }
+    } catch {}
+  }
+  if (hasSidecar) {
+    syncHostTheme();
+    if (typeof MutationObserver !== 'undefined') {
+      new MutationObserver(syncHostTheme).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['style'],
+      });
+    }
+  }
+
+  // Official 24x24 brand paths
+  const ANTIGRAVITY_PATH =
+    'M19.94 20.59c1.09.82 2.73.27 1.23-1.23C16.67 15 17.62 3 12.03 3S7.39 15 2.89 19.36c-1.64 1.64.14 2.05 1.23 1.23c4.23-2.86 3.95-7.91 7.91-7.91s3.68 5.05 7.91 7.91';
+  const CODEX_PATH =
+    'M8.086.457a6.105 6.105 0 013.046-.415c1.333.153 2.521.72 3.564 1.7a.117.117 0 00.107.029c1.408-.346 2.762-.224 4.061.366l.063.03.154.076c1.357.703 2.33 1.77 2.918 3.198.278.679.418 1.388.421 2.126a5.655 5.655 0 01-.18 1.631.167.167 0 00.04.155 5.982 5.982 0 011.578 2.891c.385 1.901-.01 3.615-1.183 5.14l-.182.22a6.063 6.063 0 01-2.934 1.851.162.162 0 00-.108.102c-.255.736-.511 1.364-.987 1.992-1.199 1.582-2.962 2.462-4.948 2.451-1.583-.008-2.986-.587-4.21-1.736a.145.145 0 00-.14-.032c-.518.167-1.04.191-1.604.185a5.924 5.924 0 01-2.595-.622 6.058 6.058 0 01-2.146-1.781c-.203-.269-.404-.522-.551-.821a7.74 7.74 0 01-.495-1.283 6.11 6.11 0 01-.017-3.064.166.166 0 00.008-.074.115.115 0 00-.037-.064 5.958 5.958 0 01-1.38-2.202 5.196 5.196 0 01-.333-1.589 6.915 6.915 0 01.188-2.132c.45-1.484 1.309-2.648 2.577-3.493.282-.188.55-.334.802-.438.286-.12.573-.22.861-.304a.129.129 0 00.087-.087A6.016 6.016 0 015.635 2.31C6.315 1.464 7.132.846 8.086.457zm-.804 7.85a.848.848 0 00-1.473.842l1.694 2.965-1.688 2.848a.849.849 0 001.46.864l1.94-3.272a.849.849 0 00.007-.854l-1.94-3.393zm5.446 6.24a.849.849 0 000 1.695h4.848a.849.849 0 000-1.696h-4.848z';
+
+  function makeBrandIcon(who, size) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size || 16));
+    svg.setAttribute('height', String(size || 16));
+    const path = document.createElementNS(ns, 'path');
+    if (who === 'Codex') {
+      svg.setAttribute('fill', 'currentColor');
+      svg.setAttribute('fill-rule', 'evenodd');
+      path.setAttribute('clip-rule', 'evenodd');
+      path.setAttribute('d', CODEX_PATH);
+    } else {
+      path.setAttribute('fill', 'url(#agBrandGrad)');
+      path.setAttribute('d', ANTIGRAVITY_PATH);
+    }
+    svg.appendChild(path);
+    return svg;
+  }
+
+  byId('emptyAgAv').appendChild(makeBrandIcon('Antigravity', 20));
+  byId('emptyCxAv').appendChild(makeBrandIcon('Codex', 20));
+
+  const urlParams = new URLSearchParams(location.search);
+  function getActiveConvId() {
+    if (hasSidecar && typeof window.sidecar.conversationId === 'string' && window.sidecar.conversationId.trim()) {
+      return window.sidecar.conversationId.trim();
+    }
+    return (urlParams.get('conversationId') || '').trim();
+  }
+
+  const state = {
+    roomId: !hasSidecar ? (urlParams.get('room') || null) : null,
+    workspaces: [],
+    creatingRoom: false,
+    viewSeq: 0,
+    conversationId: getActiveConvId() || null,
+    rooms: [],
+    roomsSig: '',
+    epoch: null,
+    rev: 0,
+    total: 0,
+    records: new Map(),
+    activeTurn: null,
+    recentTurns: [],
+    latestThreadId: null,
+    pollTimer: null,
+    pollInFlight: false,
+    pollPendingImmediate: false,
+    lastBlock: null,
+    activeWorkByKey: new Map(),
+    nodeByEventId: new Map(),
+    workGroups: [],
+  };
+
+  function el(tag, text, cls) {
+    const node = document.createElement(tag);
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    if (cls) node.className = cls;
+    return node;
+  }
+
+  function makeSvg(pathD, size) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', String(size || 13));
+    svg.setAttribute('height', String(size || 13));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.6');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', pathD);
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function makeChevron() {
+    const span = el('span', null, 'chev');
+    span.appendChild(makeSvg('M6 3.5L10.5 8L6 12.5', 12));
+    return span;
+  }
+
+  function makeShield() {
+    const span = el('span', null, 'step-shield');
+    span.appendChild(makeSvg('M8 2L13 4V7.8C13 10.9 10.9 13.3 8 14.2C5.1 13.3 3 10.9 3 7.8V4L8 2Z', 12));
+    return span;
+  }
+
+  function formatTime(iso) {
+    try {
+      const d = new Date(iso);
+      return isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    } catch { return ''; }
+  }
+
+  function formatDuration(sec) {
+    if (typeof sec !== 'number' || isNaN(sec) || sec < 0) return '';
+    if (sec < 60) return `${Math.round(sec)}s`;
+    const m = Math.floor(sec / 60);
+    const s = Math.round(sec % 60);
+    return s ? `${m}m ${s}s` : `${m}m`;
+  }
+
+  // ---- Safe DOM Markdown Renderer ----
+  function renderInlineTokens(parent, tokens) {
+    for (const tok of tokens) {
+      if (tok.type === 'text') {
+        parent.appendChild(document.createTextNode(tok.text));
+      } else if (tok.type === 'code') {
+        parent.appendChild(el('code', tok.text, 'inline'));
+      } else if (tok.type === 'strong') {
+        const strong = el('strong');
+        renderInlineTokens(strong, tok.children);
+        parent.appendChild(strong);
+      } else if (tok.type === 'em') {
+        const em = el('em');
+        renderInlineTokens(em, tok.children);
+        parent.appendChild(em);
+      } else if (tok.type === 'del') {
+        const del = el('del');
+        renderInlineTokens(del, tok.children);
+        parent.appendChild(del);
+      } else if (tok.type === 'link') {
+        const info = classifyHref(tok.href);
+        if (info.kind === 'web') {
+          const a = el('a', null, 'md-link');
+          a.href = info.href;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          renderInlineTokens(a, tok.children);
+          parent.appendChild(a);
+        } else if (info.kind === 'file') {
+          const a = el('a', null, 'md-file-link');
+          a.href = '#';
+          a.title = info.raw;
+          renderInlineTokens(a, tok.children);
+          a.onclick = ev => {
+            ev.preventDefault();
+            if (hasSidecar && window.sidecar.ui && typeof window.sidecar.ui.toggleAuxPane === 'function') {
+              window.sidecar.ui.toggleAuxPane({
+                tabType: 'fileView',
+                uri: info.uri,
+              });
+            }
+          };
+          parent.appendChild(a);
+        } else {
+          // Safe fallback: render link label cleanly without raw URL noise
+          renderInlineTokens(parent, tok.children);
+        }
+      }
+    }
+  }
+
+  function renderLinesInline(parent, lines, isListItem) {
+    if (isListItem && lines.length > 1) {
+      lines.forEach((line, idx) => {
+        const clean = line.replace(/\s+$/, '');
+        const span = el('span', null, 'md-line' + (idx > 0 ? ' sub' : ''));
+        renderInlineTokens(span, parseInlineMarkdown(clean));
+        parent.appendChild(span);
+      });
+      return;
+    }
+    lines.forEach((line, idx) => {
+      if (idx > 0) parent.appendChild(document.createElement('br'));
+      renderInlineTokens(parent, parseInlineMarkdown(line.replace(/\s+$/, '')));
+    });
+  }
+
+  function renderMarkdownBlocks(container, blocks) {
+    for (const blk of blocks) {
+      if (blk.type === 'heading') {
+        const h = el('h' + blk.level);
+        renderInlineTokens(h, parseInlineMarkdown(blk.text));
+        container.appendChild(h);
+      } else if (blk.type === 'hr') {
+        container.appendChild(document.createElement('hr'));
+      } else if (blk.type === 'code') {
+        container.appendChild(el('pre', blk.text, 'code-block'));
+      } else if (blk.type === 'blockquote') {
+        const bq = el('blockquote');
+        renderMarkdownBlocks(bq, blk.blocks);
+        container.appendChild(bq);
+      } else if (blk.type === 'table') {
+        const table = el('table');
+        const thead = el('thead');
+        const htr = el('tr');
+        for (const h of blk.headers) {
+          const th = el('th');
+          renderInlineTokens(th, parseInlineMarkdown(h));
+          htr.appendChild(th);
+        }
+        thead.appendChild(htr);
+        table.appendChild(thead);
+        const tbody = el('tbody');
+        for (const r of blk.rows) {
+          const tr = el('tr');
+          for (const c of r) {
+            const td = el('td');
+            renderInlineTokens(td, parseInlineMarkdown(c));
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        table.appendChild(tbody);
+        container.appendChild(table);
+      } else if (blk.type === 'ol' || blk.type === 'ul') {
+        const list = el(blk.type);
+        if (blk.type === 'ol' && blk.start && blk.start !== 1) {
+          list.start = blk.start;
+        }
+        let seq = blk.start || 1;
+        for (const item of blk.items) {
+          const li = el('li');
+          const num = blk.type === 'ol' ? (typeof item.value === 'number' ? item.value : seq) : null;
+          if (blk.type === 'ol') {
+            li.value = num;
+            seq = num + 1;
+          }
+          const marker = el('span', blk.type === 'ol' ? `${num}.` : '•', 'li-marker');
+          const content = el('div', null, 'li-content');
+          const subBlocks = parseMarkdownBlocks(item.raw);
+          if (subBlocks.length === 1 && subBlocks[0].type === 'paragraph') {
+            renderLinesInline(content, subBlocks[0].lines, true);
+          } else {
+            renderMarkdownBlocks(content, subBlocks);
+          }
+          li.append(marker, content);
+          list.appendChild(li);
+        }
+        container.appendChild(list);
+      } else if (blk.type === 'paragraph') {
+        const p = el('p');
+        renderLinesInline(p, blk.lines);
+        container.appendChild(p);
+      }
+    }
+  }
+
+  function renderMarkdown(container, text) {
+    container.replaceChildren();
+    renderMarkdownBlocks(container, parseMarkdownBlocks(text));
+  }
+
+  // ---- Antigravity-Style Gray Work Group Controller ----
+  function parseToolParts(rec) {
+    let parsed = null;
+    if (rec.detail) {
+      try { parsed = JSON.parse(rec.detail); } catch {}
+    }
+    const meta = rec.meta || {};
+    const toolKind = meta.tool_kind || (parsed && parsed.tool) || '';
+    const cwd = meta.cwd || '';
+    const exitCode = typeof meta.exit_code === 'number'
+      ? meta.exit_code
+      : (parsed && typeof parsed.exit_code === 'number' ? parsed.exit_code : null);
+
+    let command = meta.command || (parsed && typeof parsed.command === 'string' ? parsed.command : '');
+    if (!command && parsed && parsed.args && typeof parsed.args.CommandLine === 'string') {
+      command = parsed.args.CommandLine;
+    }
+
+    let summary = meta.summary || '';
+    if (!summary) {
+      summary = (rec.title || '').replace(/^(自动捕获|运行中|完成|失败)\s*·\s*/g, '').replace(/^(完成|失败|运行中)\s*·\s*/g, '');
+    }
+
+    let output = '';
+    if (parsed && typeof parsed.aggregated_output === 'string') {
+      output = parsed.aggregated_output;
+    } else if (parsed && parsed.changes) {
+      output = JSON.stringify(parsed.changes, null, 2);
+    } else if (parsed && parsed.error) {
+      output = typeof parsed.error === 'string' ? parsed.error : JSON.stringify(parsed.error, null, 2);
+    } else if (parsed && parsed.result !== undefined) {
+      output = typeof parsed.result === 'string' ? parsed.result : JSON.stringify(parsed.result, null, 2);
+    } else if (parsed && parsed.args) {
+      output = JSON.stringify(parsed.args, null, 2);
+    } else if (rec.detail) {
+      output = rec.detail;
+    }
+
+    return { toolKind, cwd, exitCode, command, summary, output, isHook: (rec.title || '').startsWith('自动捕获') };
+  }
+
+  function renderCommandLine(cmdEl, cwd, command, fallbackLabel) {
+    cmdEl.replaceChildren();
+    if (command) {
+      cmdEl.appendChild(el('span', cwd ? `.../${cwd} $ ` : '$ ', 'term-cwd'));
+      const trimmed = command.trim();
+      const firstSpace = trimmed.search(/\s/);
+      if (firstSpace > 0) {
+        cmdEl.appendChild(el('span', trimmed.slice(0, firstSpace), 'term-verb'));
+        cmdEl.appendChild(document.createTextNode(trimmed.slice(firstSpace)));
+      } else {
+        cmdEl.appendChild(el('span', trimmed, 'term-verb'));
+      }
+    } else {
+      cmdEl.appendChild(el('span', fallbackLabel || '', 'term-cwd'));
+    }
+  }
+
+  function createWorkGroup(turn, actor, showActorHeader, firstTimeIso) {
+    const wrap = el('section', null, 'work-group' + (showActorHeader ? ' has-head' : ''));
+    if (showActorHeader) {
+      const isCodex = actor === 'Codex';
+      const head = el('div', null, 'work-actor-head');
+      const av = el('div', null, 'bot-avatar ' + (isCodex ? 'cx' : 'ag'));
+      av.appendChild(makeBrandIcon(isCodex ? 'Codex' : 'Antigravity', 14));
+      head.append(av, el('span', actor, 'bot-name'), el('time', formatTime(firstTimeIso), 'msg-time'));
+      wrap.appendChild(head);
+    }
+    const outer = el('details', null, 'ag-tree');
+    const summary = el('summary');
+    const summaryText = el('span', '');
+    summary.append(summaryText, makeChevron());
+    const treeBody = el('div', null, 'ag-tree-body');
+    outer.append(summary, treeBody);
+    wrap.appendChild(outer);
+
+    const group = {
+      type: 'work',
+      turn,
+      actor,
+      el: wrap,
+      outer,
+      summaryText,
+      treeBody,
+      categories: new Map(),
+      steps: [],
+      lastStepMs: Date.parse(firstTimeIso || '') || 0,
+      durationSec: null,
+    };
+
+    group.computeDurationSec = () => computeActiveWorkSeconds(group.steps.map(s => s.rec), group.durationSec);
+
+    group.refreshSummary = () => {
+      const runningCount = group.steps.filter(s => s.rec.status === 'running').length;
+      const secs = group.computeDurationSec();
+      group.summaryText.textContent = formatWorkedLabel(secs, runningCount > 0);
+      group.el.hidden = group.steps.length === 0;
+    };
+
+    group.addStep = rec => {
+      const catInfo = classifyToolCategory(rec);
+      let cat = group.categories.get(catInfo.id);
+      if (!cat) {
+        const catDetails = el('details', null, 'ag-cat');
+        catDetails.open = true;
+        const catSum = el('summary');
+        catSum.append(el('span', catInfo.label), makeChevron());
+        const catBody = el('div', null, 'ag-cat-body');
+        catDetails.append(catSum, catBody);
+        group.treeBody.appendChild(catDetails);
+        cat = { details: catDetails, body: catBody };
+        group.categories.set(catInfo.id, cat);
+      }
+
+      const rowWrap = el('div', null, 'ag-step-row');
+      const stepDetails = el('details', null, 'ag-step');
+      const stepSum = el('summary');
+      const labelSpan = el('span', '', 'step-label');
+      const shield = makeShield();
+      const exitSpan = el('span', '', 'step-exit');
+      stepSum.append(labelSpan, shield, exitSpan, makeChevron());
+
+      const termCard = el('div', null, 'term-card');
+      const cmdDiv = el('div', null, 'term-cmd');
+      const outPre = el('pre', '', 'term-out');
+      termCard.append(cmdDiv, outPre);
+
+      stepDetails.append(stepSum, termCard);
+      rowWrap.appendChild(stepDetails);
+      cat.body.appendChild(rowWrap);
+
+      const stepRef = { id: rec.id, rec, rowEl: rowWrap };
+      group.steps.push(stepRef);
+
+      const updateStep = nextRec => {
+        stepRef.rec = nextRec;
+        const p = parseToolParts(nextRec);
+        labelSpan.textContent = p.summary;
+        shield.hidden = !(p.toolKind === 'command_execution' || p.isHook);
+        if (p.exitCode !== null && p.exitCode !== 0) {
+          exitSpan.textContent = `· Exited with code ${p.exitCode}`;
+          exitSpan.hidden = false;
+        } else if (nextRec.status === 'failed') {
+          exitSpan.textContent = '· Failed';
+          exitSpan.hidden = false;
+        } else {
+          exitSpan.hidden = true;
+        }
+        renderCommandLine(cmdDiv, p.cwd, p.command, p.summary);
+        outPre.textContent = p.output || '';
+        outPre.hidden = !p.output;
+        group.refreshSummary();
+      };
+
+      updateStep(rec);
+      return { kind: 'tool', el: rowWrap, group, update: updateStep };
+    };
+
+    state.workGroups.push(group);
+    return group;
+  }
+
+  // ---- Full-width Borderless Bot Message Renderer ----
+  function createChatMessage(rec, showHeader) {
+    const isCodex = rec.actor === 'Codex';
+    const wrap = el('article', null, 'chat-msg ' + (isCodex ? 'cx' : 'ag') + (showHeader ? ' has-head' : ' cont'));
+    let timeEl = null;
+    if (showHeader) {
+      const av = el('div', null, 'bot-avatar ' + (isCodex ? 'cx' : 'ag'));
+      av.appendChild(makeBrandIcon(isCodex ? 'Codex' : 'Antigravity', 14));
+      const head = el('div', null, 'msg-head');
+      const nameEl = el('span', rec.actor, 'bot-name');
+      timeEl = el('time', '', 'msg-time');
+      head.append(av, nameEl, timeEl);
+      wrap.appendChild(head);
+    }
+
+    const body = el('div', null, 'msg-body md');
+    const expandBtn = el('button', '展开完整内容', 'expand-btn');
+    expandBtn.type = 'button';
+    expandBtn.hidden = true;
+
+    let expanded = false;
+    expandBtn.onclick = () => {
+      expanded = !expanded;
+      body.classList.toggle('collapsed', !expanded);
+      expandBtn.textContent = expanded ? '收起' : '展开完整内容';
+    };
+
+    wrap.append(body, expandBtn);
+
+    const update = nextRec => {
+      if (timeEl) timeEl.textContent = formatTime(nextRec.updated_at || nextRec.time);
+      const contentText = nextRec.detail || nextRec.title || '';
+      renderMarkdown(body, contentText);
+
+      const shouldOfferCollapse = !isCodex && (contentText.length > 1000 || contentText.split('\n').length > 16);
+      expandBtn.hidden = !shouldOfferCollapse;
+      if (shouldOfferCollapse && !expanded) {
+        body.classList.add('collapsed');
+      } else {
+        body.classList.remove('collapsed');
+      }
+    };
+
+    update(rec);
+    return { kind: 'msg', el: wrap, update };
+  }
+
+  function createSystemNotice(rec) {
+    const notice = el('div', '', 'sys-notice ' + (rec.status || ''));
+    const update = nextRec => {
+      notice.className = 'sys-notice ' + (nextRec.status || '');
+      notice.textContent = nextRec.detail ? `${nextRec.title} — ${nextRec.detail}` : nextRec.title;
+    };
+    update(rec);
+    return { kind: 'notice', el: notice, update };
+  }
+
+  function updateEmpty() {
+    const stream = byId('stream');
+    const hasVisible = [...stream.children].some(ch => !ch.hidden);
+    stream.classList.toggle('is-empty', !hasVisible);
+    byId('emptyRoom').hidden = hasVisible;
+  }
+
+  function ingestEvent(rec) {
+    state.records.set(rec.id, rec);
+    if (rec.meta && rec.meta.thread_id) state.latestThreadId = rec.meta.thread_id;
+
+    if (isNoiseToolEvent(rec)) return;
+
+    const existing = state.nodeByEventId.get(rec.id);
+    if (existing) {
+      existing.update(rec);
+      return;
+    }
+
+    const stream = byId('stream');
+
+    if (rec.kind === '状态') {
+      const title = rec.title || '';
+      if (rec.status === 'completed' || title.startsWith('本轮完成')) {
+        let sec = rec.meta && typeof rec.meta.elapsed_seconds === 'number' ? rec.meta.elapsed_seconds : null;
+        if (sec === null) {
+          const m = title.match(/(\d+(?:\.\d+)?)s/);
+          if (m) sec = parseFloat(m[1]);
+        }
+        if (sec !== null) {
+          const codexGroups = state.workGroups.filter(g => g.turn === rec.turn && g.actor === 'Codex');
+          if (codexGroups.length === 1) {
+            codexGroups[0].durationSec = sec;
+            codexGroups[0].refreshSummary();
+          }
+        }
+        state.activeWorkByKey.delete('Codex\0' + rec.turn);
+        return;
+      }
+      if (rec.status === 'running' || title.includes('已连接')) {
+        return;
+      }
+      const noticeEntry = createSystemNotice(rec);
+      stream.appendChild(noticeEntry.el);
+      state.nodeByEventId.set(rec.id, noticeEntry);
+      state.lastBlock = { type: 'notice', turn: rec.turn, actor: rec.actor };
+      return;
+    }
+
+    if (rec.kind === '工具') {
+      const key = rec.actor + '\0' + rec.turn;
+      const recMs = Date.parse(rec.time || '') || 0;
+      let group =
+        state.activeWorkByKey.get(key) ||
+        (state.lastBlock &&
+        state.lastBlock.type === 'work' &&
+        state.lastBlock.actor === rec.actor &&
+        state.lastBlock.turn === rec.turn
+          ? state.lastBlock
+          : null);
+      // Split Antigravity tool groups automatically if >2 minutes idle passed between turns (e.g. legacy logs)
+      if (
+        group &&
+        rec.actor === 'Antigravity' &&
+        group.lastStepMs &&
+        recMs &&
+        recMs - group.lastStepMs > 120 * 1000
+      ) {
+        group = null;
+      }
+      if (!group) {
+        const needHeader = !state.lastBlock || state.lastBlock.actor !== rec.actor;
+        group = createWorkGroup(rec.turn, rec.actor, needHeader, rec.time);
+        stream.appendChild(group.el);
+        state.activeWorkByKey.set(key, group);
+      }
+      if (recMs > group.lastStepMs) group.lastStepMs = recMs;
+      state.lastBlock = group;
+      const stepEntry = group.addStep(rec);
+      state.nodeByEventId.set(rec.id, stepEntry);
+      return;
+    }
+
+    // Message ends any open work group for this actor/turn so subsequent tools start fresh below the message
+    const isContinuation = Boolean(
+      state.lastBlock && state.lastBlock.actor === rec.actor && state.lastBlock.turn === rec.turn
+    );
+    state.activeWorkByKey.delete(rec.actor + '\0' + rec.turn);
+    if (rec.actor === 'Antigravity') {
+      for (const k of [...state.activeWorkByKey.keys()]) {
+        if (k.startsWith('Antigravity\0')) state.activeWorkByKey.delete(k);
+      }
+    }
+    const msgEntry = createChatMessage(rec, !isContinuation);
+    stream.appendChild(msgEntry.el);
+    state.nodeByEventId.set(rec.id, msgEntry);
+    state.lastBlock = { type: 'msg', turn: rec.turn, actor: rec.actor };
+  }
+
+  function sidecarFetch(path, opts) {
+    const fn = hasSidecar && typeof window.sidecar.fetch === 'function'
+      ? window.sidecar.fetch.bind(window.sidecar)
+      : fetch;
+    return fn(path, opts);
+  }
+
+  function resetLocalStream() {
+    state.epoch = null;
+    state.rev = 0;
+    state.records.clear();
+    state.nodeByEventId.clear();
+    state.workGroups = [];
+    state.activeWorkByKey.clear();
+    state.lastBlock = null;
+    state.activeTurn = null;
+    byId('stream').replaceChildren();
+  }
+
+  function switchRoom(targetRoomId) {
+    if (!targetRoomId || targetRoomId === state.roomId) return;
+    state.viewSeq += 1;
+    state.roomId = targetRoomId;
+    resetLocalStream();
+    renderRoomTabs();
+    updateChrome();
+    updateEmpty();
+
+    const anyRunning = state.rooms.some(r => r.running);
+    const conv = getActiveConvId();
+    if (hasSidecar && conv && !anyRunning) {
+      sidecarFetch('/api/focus', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conversationId: conv, room_id: targetRoomId }),
+      }).catch(() => {});
+    }
+    schedulePoll(10);
+  }
+
+  async function createNewRoom() {
+    if (state.creatingRoom) return;
+    const conv = getActiveConvId();
+    if (hasSidecar && !conv) return;
+    state.creatingRoom = true;
+    const addBtn = byId('newRoomBtn');
+    if (addBtn) addBtn.disabled = true;
+    state.viewSeq += 1;
+    const reqSeq = state.viewSeq;
+    try {
+      let snap;
+      if (hasSidecar) {
+        const res = await sidecarFetch('/api/rooms', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ conversationId: conv, workspaces: state.workspaces }),
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        snap = await res.json();
+      } else {
+        const res = await fetch('/rooms?scope=session', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + httpToken },
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        snap = await res.json();
+      }
+      if (reqSeq !== state.viewSeq) return;
+      if (snap && typeof snap === 'object' && snap.room_id) {
+        state.roomId = snap.room_id;
+        resetLocalStream();
+        applySnapshot(snap, true);
+        const list = byId('roomTabsList');
+        const activeTab = list && list.querySelector('.room-tab.active');
+        if (activeTab && typeof activeTab.scrollIntoView === 'function') {
+          activeTab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }
+      }
+      schedulePoll(200);
+    } catch {
+      schedulePoll(500);
+    } finally {
+      state.creatingRoom = false;
+      const btn = byId('newRoomBtn');
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function renderRoomTabs() {
+    const nav = byId('roomTabs');
+    const list = byId('roomTabsList');
+    const rooms = Array.isArray(state.rooms) ? state.rooms : [];
+    if (rooms.length === 0) {
+      nav.hidden = true;
+      state.roomsSig = '';
+      return;
+    }
+
+    const sig =
+      rooms.map(r => `${r.room_id}|${r.title}|${r.running ? 1 : 0}|${r.room_id === state.roomId ? 1 : 0}`).join(';') +
+      `::${state.creatingRoom ? 1 : 0}`;
+    if (sig === state.roomsSig) {
+      nav.hidden = false;
+      return;
+    }
+    state.roomsSig = sig;
+    list.replaceChildren();
+    for (const r of rooms) {
+      const btn = el('button', null, 'room-tab' + (r.room_id === state.roomId ? ' active' : ''));
+      btn.type = 'button';
+      btn.appendChild(document.createTextNode(r.title || r.room_id));
+      if (r.running) {
+        btn.appendChild(el('span', '· 运行中', 'room-tab-state'));
+      }
+      btn.onclick = () => switchRoom(r.room_id);
+      list.appendChild(btn);
+    }
+    const addBtn = el('button', null, 'room-add-btn');
+    addBtn.id = 'newRoomBtn';
+    addBtn.type = 'button';
+    addBtn.title = '新建 Agent Room';
+    addBtn.setAttribute('aria-label', '新建 Agent Room');
+    addBtn.disabled = state.creatingRoom;
+    addBtn.appendChild(makeSvg('M8 3.2V12.8M3.2 8H12.8', 13));
+    addBtn.onclick = createNewRoom;
+    list.appendChild(addBtn);
+    nav.hidden = false;
+  }
+
+  function updateChrome() {
+    const active = state.activeTurn;
+    const recent = state.recentTurns && state.recentTurns[0];
+    const threadId = (active && active.thread_id) || (recent && recent.thread_id) || state.latestThreadId;
+    state.latestThreadId = threadId || null;
+
+    renderRoomTabs();
+
+    const liveBar = byId('liveBar');
+    if (active) {
+      liveBar.hidden = false;
+      byId('cancelBtn').disabled = false;
+      const liveText = byId('liveText');
+      liveText.replaceChildren();
+      liveText.appendChild(el('strong', `Codex 运行中 (${formatDuration(active.elapsed_seconds)})`));
+      if (active.last_activity) {
+        liveText.appendChild(document.createTextNode(' · ' + active.last_activity));
+      }
+    } else {
+      liveBar.hidden = true;
+    }
+  }
+
+  function isNearBottom() {
+    const doc = document.documentElement;
+    return doc.scrollHeight - (window.scrollY + window.innerHeight) < 96;
+  }
+
+  function applySnapshot(snap, fromAction) {
+    if (snap && typeof snap === 'object') {
+      if (Array.isArray(snap.rooms)) {
+        state.rooms = snap.rooms;
+      }
+    }
+    // Ignore stale poll responses for a room the user already switched away from
+    if (!fromAction && state.roomId && snap && 'room_id' in snap && snap.room_id && snap.room_id !== state.roomId) {
+      renderRoomTabs();
+      return { hasMore: false };
+    }
+
+    const decision = decideSnapshotUpdate(state, snap);
+    if (!decision.accept) {
+      renderRoomTabs();
+      return { hasMore: false };
+    }
+
+    const stickBottom = isNearBottom();
+
+    if (decision.reset) {
+      state.records.clear();
+      state.nodeByEventId.clear();
+      state.workGroups = [];
+      state.activeWorkByKey.clear();
+      state.lastBlock = null;
+      byId('stream').replaceChildren();
+    }
+
+    state.roomId = decision.nextRoomId;
+    state.epoch = decision.nextEpoch;
+    state.rev = decision.nextRev;
+    if (typeof snap.total === 'number') state.total = snap.total;
+    if ('active_turn' in snap) state.activeTurn = snap.active_turn;
+    if (Array.isArray(snap.recent_turns)) state.recentTurns = snap.recent_turns;
+
+    const events = Array.isArray(snap.events) ? snap.events : [];
+    for (const rec of events) {
+      if (!rec || typeof rec.id !== 'number') continue;
+      ingestEvent(rec);
+    }
+
+    updateChrome();
+    updateEmpty();
+
+    if (stickBottom && events.length > 0) {
+      window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'auto' });
+    }
+    return { hasMore: decision.hasMore };
+  }
+
+  // ---- Single-Flight Incremental Polling ----
+  function schedulePoll(delayMs) {
+    clearTimeout(state.pollTimer);
+    if (state.pollInFlight) {
+      if (delayMs <= 60) state.pollPendingImmediate = true;
+      return;
+    }
+    state.pollTimer = setTimeout(pollOnce, delayMs);
+  }
+
+  async function pollOnce() {
+    if (state.pollInFlight) {
+      state.pollPendingImmediate = true;
+      return;
+    }
+    state.pollInFlight = true;
+    const pollSeq = state.viewSeq;
+    let nextDelay = document.hidden ? 4500 : (state.activeTurn ? 1000 : 1500);
+    try {
+      let snap;
+      if (hasSidecar) {
+        const conv = getActiveConvId();
+        if (conv !== (state.conversationId || '')) {
+          state.viewSeq += 1;
+          state.conversationId = conv || null;
+          state.roomId = null;
+          state.rooms = [];
+          state.roomsSig = '';
+          resetLocalStream();
+          updateChrome();
+          updateEmpty();
+          nextDelay = 10;
+          return;
+        }
+        if (!conv) {
+          state.rooms = [];
+          updateChrome();
+          updateEmpty();
+          return;
+        }
+        const qs = new URLSearchParams({
+          conversationId: conv,
+          after_rev: String(state.rev),
+        });
+        if (state.roomId) qs.set('room_id', state.roomId);
+        if (state.epoch !== null) qs.set('epoch', String(state.epoch));
+        const res = await sidecarFetch('/api/snapshot?' + qs.toString(), { method: 'GET' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        snap = await res.json();
+      } else {
+        const qs = new URLSearchParams({ after: String(state.rev), scope: 'session' });
+        if (state.roomId) qs.set('room', state.roomId);
+        if (state.epoch !== null) qs.set('epoch', String(state.epoch));
+        const res = await fetch('/events?' + qs.toString(), {
+          headers: { Authorization: 'Bearer ' + httpToken },
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        snap = await res.json();
+      }
+      if (pollSeq !== state.viewSeq) {
+        nextDelay = 10;
+        return;
+      }
+      const outcome = applySnapshot(snap, false);
+      if (outcome.hasMore) nextDelay = 40;
+    } catch {
+      nextDelay = 2500;
+    } finally {
+      state.pollInFlight = false;
+      const immediate = state.pollPendingImmediate;
+      state.pollPendingImmediate = false;
+      schedulePoll(immediate ? 40 : nextDelay);
+    }
+  }
+
+  // ---- Actions ----
+  byId('cancelBtn').onclick = async () => {
+    const btn = byId('cancelBtn');
+    btn.disabled = true;
+    try {
+      if (hasSidecar) {
+        const conv = getActiveConvId();
+        if (conv && state.roomId) {
+          await sidecarFetch('/api/cancel', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ conversationId: conv, room_id: state.roomId }),
+          });
+        }
+      } else {
+        const q = state.roomId ? '?room=' + encodeURIComponent(state.roomId) : '';
+        await fetch('/cancel' + q, { method: 'POST', headers: { Authorization: 'Bearer ' + httpToken } });
+      }
+      schedulePoll(40);
+    } catch {
+      btn.disabled = false;
+    }
+  };
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) schedulePoll(20);
+  });
+
+  if (hasSidecar && typeof window.sidecar.onWorkspaceChange === 'function') {
+    window.sidecar.onWorkspaceChange(uris => {
+      state.workspaces = Array.isArray(uris) ? uris : [];
+    });
+  }
+
+  // ---- Boot ----
+  (async () => {
+    if (hasSidecar && typeof window.sidecar.getWorkspaceUris === 'function') {
+      try {
+        const uris = await window.sidecar.getWorkspaceUris();
+        if (Array.isArray(uris)) state.workspaces = uris;
+      } catch {}
+    }
+    schedulePoll(10);
+  })();
+})();
+</script>
+</body>
+</html>

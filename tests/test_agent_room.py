@@ -1,0 +1,1433 @@
+"""Comprehensive automated tests for the Agent Room Antigravity plugin."""
+from __future__ import annotations
+
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from urllib.error import HTTPError
+from urllib.parse import urlparse
+from urllib.request import ProxyHandler, Request, build_opener
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src import agent_runner
+from src.agent_runner import TurnManager, build_child_env
+from src.events import EventStore, resolve_data_dir
+from src.rooms import RoomManager, write_session_context
+from src.server import APP_MIME_TYPE, APP_RESOURCE_URI, McpServer
+
+
+MOCK_CODEX_SCRIPT = r"""#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+import time
+
+mode = os.environ.get("MOCK_CODEX_MODE", "success")
+thread_id = os.environ.get("MOCK_CODEX_THREAD", "11111111-2222-3333-4444-555555555555")
+marker = os.environ.get("MOCK_CODEX_MARKER")
+if marker:
+    with open(marker, "w", encoding="utf-8") as fh:
+        fh.write("started\n")
+prompt = sys.stdin.read()
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+emit({"type": "thread.started", "thread_id": thread_id})
+
+if mode == "success":
+    emit({"type": "item.started", "item": {"id": "cmd1", "type": "command_execution", "command": "pytest"}})
+    emit({"type": "item.updated", "item": {"id": "cmd1", "type": "command_execution", "command": "pytest", "aggregated_output": "running..."}})
+    emit({"type": "item.completed", "item": {"id": "cmd1", "type": "command_execution", "command": "pytest", "exit_code": 0, "aggregated_output": "1 passed"}})
+    emit({"type": "item.completed", "item": None})
+    emit({"type": "item.completed", "item": {"id": "msg1", "type": "agent_message", "text": "Mock reply for: " + prompt.splitlines()[-1]}})
+    emit({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 42}})
+    sys.exit(0)
+
+if mode == "transient_error":
+    emit({"type": "error", "message": "Reconnecting... 1/5 (stream disconnected before completion)"})
+    emit({"type": "item.completed", "item": {"id": "msg1", "type": "agent_message", "text": "Recovered cleanly!"}})
+    emit({"type": "turn.completed"})
+    sys.exit(0)
+
+if mode == "turn_failed_with_changes":
+    emit({"type": "item.completed", "item": {"id": "fc1", "type": "file_change", "changes": [{"path": "app.py", "kind": "update"}]}})
+    emit({"type": "turn.failed", "error": {"message": "Upstream model error"}})
+    sys.exit(1)
+
+if mode == "slow":
+    emit({"type": "item.started", "item": {"id": "cmd1", "type": "command_execution", "command": "sleep 30"}})
+    for i in range(60):
+        time.sleep(0.15)
+        if i in (2, 4):
+            emit({"type": "item.started", "item": {"id": f"c{i}", "type": "command_execution", "command": f"echo step {i}"}})
+            emit({"type": "item.completed", "item": {"id": f"c{i}", "type": "command_execution", "command": f"echo step {i}", "exit_code": 0}})
+    emit({"type": "item.completed", "item": {"id": "msg1", "type": "agent_message", "text": "finished slow"}})
+    emit({"type": "turn.completed"})
+    sys.exit(0)
+
+if mode == "stubborn_grandchild":
+    pid_file = os.environ.get("MOCK_GRANDCHILD_PID_FILE", "")
+    # Spawn a descendant that ignores SIGTERM and inherits stdout!
+    child_code = (
+        "import os, signal, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"open({pid_file!r}, 'w').write(str(os.getpid())) if {pid_file!r} else None; "
+        "time.sleep(60)"
+    )
+    subprocess.Popen([sys.executable, "-c", child_code], stdout=sys.stdout)
+    emit({"type": "item.started", "item": {"id": "cmd1", "type": "command_execution", "command": "spawn stubborn"}})
+    # Main codex process exits immediately while stubborn grandchild still holds stdout!
+    time.sleep(0.2)
+    sys.exit(0)
+
+sys.stderr.write("Unknown mock mode\n")
+sys.exit(2)
+"""
+
+
+def make_mock_codex(tmpdir: Path) -> Path:
+    script = tmpdir / "mock_codex"
+    script.write_text(MOCK_CODEX_SCRIPT, encoding="utf-8")
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return script
+
+
+class PluginBundleTests(unittest.TestCase):
+    def test_plugin_manifest_and_structure(self) -> None:
+        manifest_path = ROOT / "plugin.json"
+        self.assertTrue(manifest_path.is_file())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+        allowed_fields = {
+            "name",
+            "displayName",
+            "version",
+            "description",
+            "logo",
+            "suggestedPrompts",
+            "author",
+            "homepage",
+            "repository",
+            "disabled",
+        }
+        self.assertTrue(set(manifest.keys()).issubset(allowed_fields))
+        self.assertEqual(manifest["name"], "agent-room")
+        self.assertEqual(len(manifest["suggestedPrompts"]), 3)
+        self.assertTrue((ROOT / manifest["logo"]).is_file())
+
+        mcp_cfg = json.loads((ROOT / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertIn("agent-room", mcp_cfg["mcpServers"])
+        args = mcp_cfg["mcpServers"]["agent-room"]["args"]
+        self.assertIn("${PLUGIN_ROOT}/server.py", args)
+        self.assertIn("${PLUGIN_DATA}", args)
+
+        hooks_cfg = json.loads((ROOT / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("agent-room-activity", hooks_cfg)
+        self.assertIn("PreInvocation", hooks_cfg["agent-room-activity"])
+        self.assertIn("PreToolUse", hooks_cfg["agent-room-activity"])
+        self.assertIn("PostToolUse", hooks_cfg["agent-room-activity"])
+        self.assertTrue((ROOT / "scripts" / "hook_context.py").is_file())
+        self.assertTrue((ROOT / "scripts" / "hook_pretool.py").is_file())
+        self.assertTrue((ROOT / "scripts" / "hook_report.py").is_file())
+        self.assertTrue((ROOT / "scripts" / "panel_api.py").is_file())
+
+        sidecar_cfg = json.loads((ROOT / "sidecars" / "agent_panel" / "sidecar.json").read_text(encoding="utf-8"))
+        self.assertTrue(sidecar_cfg["has_web_ui"])
+        views = sidecar_cfg["ui_config"]["views"]
+        self.assertEqual(len(views), 1)
+        self.assertEqual(views[0]["entrypoint"], "SIDECAR_UI_ENTRYPOINT_AUX_PANE")
+        self.assertTrue((ROOT / "sidecars" / "agent_panel" / "main.mjs").is_file())
+        self.assertTrue((ROOT / "sidecars" / "agent_panel" / "store.mjs").is_file())
+
+        skill_text = (ROOT / "skills" / "agent-collab" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertTrue(skill_text.startswith("---\n"))
+        self.assertIn("name: agent-collab", skill_text)
+
+        rules_text = (ROOT / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertFalse(rules_text.lstrip().startswith("---"))
+
+
+class EventStoreTests(unittest.TestCase):
+    def test_upsert_incremental_clear_and_external_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            store = EventStore(data_dir=data_dir, maxlen=100)
+
+            e1 = store.add("轮次 1", "Codex", "工具", "运行中 · pytest", "line 1", status="running", item_key="t1:cmd1")
+            e2 = store.add("轮次 1", "Codex", "工具", "完成 · pytest", "1 passed", status="completed", item_key="t1:cmd1")
+            self.assertEqual(e1["id"], e2["id"])
+            self.assertGreater(e2["rev"], e1["rev"])
+
+            snap_all = store.snapshot(after_rev=0)
+            self.assertEqual(snap_all["total"], 1)
+            self.assertEqual(len(snap_all["events"]), 1)
+            self.assertEqual(snap_all["events"][0]["title"], "完成 · pytest")
+
+            hook_line = json.dumps(
+                {
+                    "uid": "ext-hook-001",
+                    "turn": "对话 abcd",
+                    "actor": "Antigravity",
+                    "kind": "工具",
+                    "title": "自动捕获 · 完成 · read_file",
+                    "detail": "{}",
+                    "status": "completed",
+                    "time": "2026-12-09T00:00:00+00:00",
+                }
+            )
+            with (data_dir / "events.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(hook_line + "\n")
+
+            snap_inc = store.snapshot(after_rev=snap_all["rev"], epoch=snap_all["epoch"])
+            self.assertFalse(snap_inc["reset"])
+            self.assertEqual(snap_inc["total"], 2)
+            self.assertEqual(len(snap_inc["events"]), 1)
+            self.assertEqual(snap_inc["events"][0]["actor"], "Antigravity")
+
+            store2 = EventStore(data_dir=data_dir, maxlen=100)
+            self.assertEqual(store2.snapshot(after_rev=0)["total"], 2)
+
+            old_epoch = snap_inc["epoch"]
+            store.clear()
+            snap_after_clear = store.snapshot(after_rev=snap_inc["rev"], epoch=old_epoch)
+            self.assertTrue(snap_after_clear["reset"])
+            self.assertEqual(snap_after_clear["total"], 0)
+
+    def test_compaction_preserves_uid_and_dedups_across_instances(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            store_a = EventStore(data_dir=data_dir, maxlen=20, compact_threshold_lines=30)
+            store_b = EventStore(data_dir=data_dir, maxlen=20, compact_threshold_lines=30)
+
+            for i in range(10):
+                store_a.add("轮次 1", "Codex", "消息", f"msg-{i}", f"body-{i}")
+            # store_b syncs first 10
+            self.assertEqual(store_b.snapshot(after_rev=0)["total"], 10)
+
+            # Force store_a to compact (inode changes)
+            for i in range(10, 35):
+                store_a.add("轮次 1", "Codex", "消息", f"msg-{i}", f"body-{i}")
+
+            # store_b reloads compacted file without duplicating retained records
+            snap_b = store_b.snapshot(after_rev=0)
+            titles = [e["title"] for e in snap_b["events"]]
+            self.assertEqual(len(titles), len(set(titles)))
+            self.assertEqual(snap_b["total"], 20)
+
+    def test_hook_only_writes_trigger_compaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            store = EventStore(data_dir=data_dir, maxlen=20, compact_threshold_lines=35)
+            events_file = data_dir / "events.jsonl"
+            with events_file.open("a", encoding="utf-8") as fh:
+                for i in range(50):
+                    fh.write(
+                        json.dumps(
+                            {
+                                "uid": f"h-{i}",
+                                "turn": "对话 1",
+                                "actor": "Antigravity",
+                                "kind": "工具",
+                                "title": f"t-{i}",
+                                "detail": "d",
+                                "status": "completed",
+                                "time": "2026-12-09T00:00:00+00:00",
+                            }
+                        )
+                        + "\n"
+                    )
+            snap = store.snapshot(after_rev=0)
+            self.assertEqual(snap["total"], 20)
+            # Disk file must have been compacted down to <= 20 lines
+            disk_lines = [l for l in events_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertLessEqual(len(disk_lines), 20)
+
+    def test_private_dir_rejects_symlink_and_enforces_perms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "real"
+            target.mkdir()
+            link = Path(tmp) / "link"
+            link.symlink_to(target)
+            with self.assertRaises(ValueError):
+                resolve_data_dir(str(link))
+
+            private_dir = resolve_data_dir(str(Path(tmp) / "priv"))
+            if os.name != "nt":
+                mode = stat.S_IMODE(private_dir.lstat().st_mode)
+                self.assertEqual(mode, 0o700)
+
+    def test_byte_budgeted_pagination_backfills_all_events_under_1mib(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EventStore(data_dir=Path(tmp) / "data", maxlen=600)
+            payload_text = "中" * 2000  # ~6000 UTF-8 bytes per event
+            for i in range(90):
+                store.add("轮次 1", "Codex", "消息", f"msg-{i}", payload_text)
+
+            collected = []
+            cursor = 0
+            epoch = None
+            pages = 0
+            while True:
+                snap = store.snapshot(after_rev=cursor, epoch=epoch, max_bytes=180 * 1024)
+                encoded_len = len(json.dumps(snap, ensure_ascii=False).encode("utf-8"))
+                self.assertLess(encoded_len, 250 * 1024)
+                collected.extend(snap["events"])
+                cursor = snap["rev"]
+                epoch = snap["epoch"]
+                pages += 1
+                if not snap["has_more"]:
+                    break
+                self.assertLess(pages, 20)
+
+            self.assertGreater(pages, 1)
+            self.assertEqual(len(collected), 90)
+            self.assertEqual([e["title"] for e in collected], [f"msg-{i}" for i in range(90)])
+
+    def test_unexpanded_template_dir_falls_back(self) -> None:
+        resolved = resolve_data_dir("${PLUGIN_DATA}")
+        self.assertNotIn("${PLUGIN_DATA}", str(resolved))
+        self.assertTrue(resolved.is_dir())
+
+
+class AgentRunnerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmpdir = Path(self._tmp.name)
+        self.workspace = self.tmpdir / "repo"
+        self.workspace.mkdir()
+        self.mock_codex = make_mock_codex(self.tmpdir)
+        self.events = EventStore(data_dir=self.tmpdir / "data")
+
+    def tearDown(self) -> None:
+        for k in ("MOCK_CODEX_MODE", "MOCK_CODEX_MARKER", "MOCK_GRANDCHILD_PID_FILE"):
+            os.environ.pop(k, None)
+        self._tmp.cleanup()
+
+    def test_success_turn_and_tool_upsert(self) -> None:
+        os.environ["MOCK_CODEX_MODE"] = "success"
+        turns = TurnManager(self.events, default_workspace=self.workspace, codex_path=str(self.mock_codex))
+        progress_msgs = []
+        rec = turns.start_turn(
+            {"message": "hello codex", "mode": "review"},
+            progress_cb=lambda step, msg: progress_msgs.append((step, msg)),
+        )
+        self.assertTrue(rec.done_event.wait(timeout=10))
+        self.assertEqual(rec.status, "completed")
+        self.assertEqual(rec.thread_id, "11111111-2222-3333-4444-555555555555")
+        self.assertIn("Mock reply for: hello codex", rec.answers[0])
+        self.assertEqual(rec.tool_count, 1)
+        self.assertTrue(len(progress_msgs) >= 2)
+
+        tool_events = [e for e in self.events.snapshot(after_rev=0)["events"] if e["kind"] == "工具"]
+        self.assertEqual(len(tool_events), 1)
+        self.assertIn("完成 · command_execution", tool_events[0]["title"])
+        self.assertEqual(tool_events[0]["meta"]["command"], "pytest")
+
+    def test_transient_reconnect_error_does_not_fail_turn(self) -> None:
+        os.environ["MOCK_CODEX_MODE"] = "transient_error"
+        turns = TurnManager(self.events, default_workspace=self.workspace, codex_path=str(self.mock_codex))
+        rec = turns.start_turn({"message": "please review"})
+        self.assertTrue(rec.done_event.wait(timeout=10))
+        self.assertEqual(rec.status, "completed")
+        self.assertEqual(rec.answers, ["Recovered cleanly!"])
+
+    def test_turn_failed_reports_changed_files(self) -> None:
+        os.environ["MOCK_CODEX_MODE"] = "turn_failed_with_changes"
+        turns = TurnManager(self.events, default_workspace=self.workspace, codex_path=str(self.mock_codex), allow_edits=True)
+        rec = turns.start_turn({"message": "edit app.py", "mode": "work"})
+        self.assertTrue(rec.done_event.wait(timeout=10))
+        self.assertEqual(rec.status, "failed")
+        self.assertEqual(rec.changed_files, ["app.py"])
+        text = rec.format_result_text()
+        self.assertIn("Upstream model error", text)
+        self.assertIn("app.py", text)
+
+    def test_cancel_slow_turn_and_release_lock(self) -> None:
+        os.environ["MOCK_CODEX_MODE"] = "slow"
+        turns = TurnManager(self.events, default_workspace=self.workspace, codex_path=str(self.mock_codex))
+        rec = turns.start_turn({"message": "long work"})
+        time.sleep(0.3)
+        self.assertEqual(rec.status, "running")
+
+        with self.assertRaises(RuntimeError):
+            turns.start_turn({"message": "concurrent call"})
+
+        cancelled = turns.cancel()
+        self.assertIsNotNone(cancelled)
+        self.assertTrue(rec.done_event.wait(timeout=5))
+        self.assertEqual(rec.status, "cancelled")
+
+        os.environ["MOCK_CODEX_MODE"] = "success"
+        rec2 = turns.start_turn({"message": "after cancel"})
+        self.assertTrue(rec2.done_event.wait(timeout=10))
+        self.assertEqual(rec2.status, "completed")
+
+    @unittest.skipIf(os.name == "nt", "POSIX process group SIGTERM-ignoring grandchild test")
+    def test_cancel_kills_sigterm_ignoring_grandchild_holding_stdout(self) -> None:
+        pid_file = self.tmpdir / "grandchild.pid"
+        os.environ["MOCK_CODEX_MODE"] = "stubborn_grandchild"
+        os.environ["MOCK_GRANDCHILD_PID_FILE"] = str(pid_file)
+        turns = TurnManager(self.events, default_workspace=self.workspace, codex_path=str(self.mock_codex))
+        rec = turns.start_turn({"message": "spawn stubborn"})
+        # Wait for grandchild to write its PID and main process to exit
+        deadline = time.monotonic() + 5.0
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(pid_file.exists())
+        grandchild_pid = int(pid_file.read_text().strip())
+        time.sleep(0.3)  # main mock_codex has exited, grandchild still holds stdout!
+
+        turns.cancel()
+        self.assertTrue(rec.done_event.wait(timeout=6), "Turn hung on stubborn grandchild stdout!")
+        self.assertEqual(rec.status, "cancelled")
+        # Grandchild must be dead (either reaped or zombie waiting on container PID 1)
+        still_live = True
+        try:
+            os.kill(grandchild_pid, 0)
+            stat_path = Path(f"/proc/{grandchild_pid}/stat")
+            if stat_path.exists():
+                txt = stat_path.read_text(encoding="ascii", errors="ignore")
+                rp = txt.rfind(")")
+                if rp != -1 and txt[rp + 2 :].split()[0] == "Z":
+                    still_live = False
+        except ProcessLookupError:
+            still_live = False
+        self.assertFalse(still_live, f"Stubborn grandchild {grandchild_pid} is still alive!")
+
+    def test_timeout_watchdog_terminates_turn(self) -> None:
+        os.environ["MOCK_CODEX_MODE"] = "slow"
+        orig_min = agent_runner.MIN_TIMEOUT_SECONDS
+        agent_runner.MIN_TIMEOUT_SECONDS = 1
+        try:
+            turns = TurnManager(self.events, default_workspace=self.workspace, codex_path=str(self.mock_codex), default_timeout=1)
+            rec = turns.start_turn({"message": "timeout me", "timeout_seconds": 1})
+            self.assertTrue(rec.done_event.wait(timeout=6))
+            self.assertEqual(rec.status, "timed_out")
+            self.assertIsNone(turns.active_summary())
+        finally:
+            agent_runner.MIN_TIMEOUT_SECONDS = orig_min
+
+    @unittest.skipIf(os.name == "nt", "POSIX shebang PATH resolution test")
+    def test_nvm_script_runs_with_stripped_gui_path(self) -> None:
+        bin_dir = self.tmpdir / "nvm_bin"
+        bin_dir.mkdir()
+        fake_runtime = bin_dir / "fake_codex_runtime"
+        fake_runtime.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
+        fake_runtime.chmod(0o755)
+
+        wrapper = bin_dir / "codex"
+        wrapper.write_text("#!/usr/bin/env fake_codex_runtime\n" + "\n".join(MOCK_CODEX_SCRIPT.splitlines()[1:]), encoding="utf-8")
+        wrapper.chmod(0o755)
+
+        env = build_child_env(str(wrapper))
+        self.assertEqual(env["PATH"].split(os.pathsep)[0], str(bin_dir))
+
+        os.environ["MOCK_CODEX_MODE"] = "success"
+        turns = TurnManager(self.events, default_workspace=self.workspace, codex_path=str(wrapper))
+        rec = turns.start_turn({"message": "nvm path test"})
+        self.assertTrue(rec.done_event.wait(timeout=10))
+        self.assertEqual(rec.status, "completed")
+        self.assertIn("Mock reply for: nvm path test", rec.answers[0])
+
+    def test_allowed_roots_security_boundary(self) -> None:
+        outside = self.tmpdir / "outside"
+        outside.mkdir()
+        turns = TurnManager(
+            self.events,
+            allowed_roots=[self.workspace],
+            codex_path=str(self.mock_codex),
+        )
+        with self.assertRaises(ValueError) as ctx:
+            turns.start_turn({"message": "hi", "workspace": str(outside)})
+        self.assertIn("outside allowed roots", str(ctx.exception))
+
+    def test_tiered_concurrency_parallel_reviews_and_work_exclusion(self) -> None:
+        os.environ["MOCK_CODEX_MODE"] = "slow"
+        ws2 = self.tmpdir / "repo2"
+        ws2.mkdir()
+        store1 = EventStore(data_dir=self.tmpdir / "r1")
+        store2 = EventStore(data_dir=self.tmpdir / "r2")
+        store3 = EventStore(data_dir=self.tmpdir / "r3")
+        turns = TurnManager(
+            default_workspace=self.workspace,
+            codex_path=str(self.mock_codex),
+            allow_edits=True,
+            max_concurrent=3,
+        )
+        try:
+            # Two `review` turns in DIFFERENT rooms on the SAME workspace run concurrently!
+            r1 = turns.start_turn({"message": "sec review", "mode": "review"}, room_id="rm-1", event_store=store1)
+            r2 = turns.start_turn({"message": "perf review", "mode": "review"}, room_id="rm-2", event_store=store2)
+            time.sleep(0.25)
+            self.assertEqual(r1.status, "running")
+            self.assertEqual(r2.status, "running")
+            self.assertEqual(len(turns.active_summaries()), 2)
+
+            # Same room_id must still reject concurrent run
+            with self.assertRaises(RuntimeError):
+                turns.start_turn({"message": "dup room", "mode": "review"}, room_id="rm-1", event_store=store1)
+
+            # Cancel one, then test mode='work' mutual exclusion on same workspace vs different workspace
+            turns.cancel(room_id="rm-1")
+            turns.cancel(room_id="rm-2")
+            self.assertTrue(r1.done_event.wait(timeout=5))
+            self.assertTrue(r2.done_event.wait(timeout=5))
+
+            w1 = turns.start_turn(
+                {"message": "edit repo1", "mode": "work", "workspace": str(self.workspace)},
+                room_id="rm-w1",
+                event_store=store1,
+            )
+            time.sleep(0.2)
+            # Second `work` turn on SAME workspace MUST be blocked
+            with self.assertRaises(RuntimeError) as ctx:
+                turns.start_turn(
+                    {"message": "conflict edit repo1", "mode": "work", "workspace": str(self.workspace)},
+                    room_id="rm-w2",
+                    event_store=store2,
+                )
+            self.assertIn("Parallel `work` edits", str(ctx.exception))
+
+            # Second `work` turn on DIFFERENT workspace IS allowed concurrently!
+            w3 = turns.start_turn(
+                {"message": "edit repo2", "mode": "work", "workspace": str(ws2)},
+                room_id="rm-w3",
+                event_store=store3,
+            )
+            time.sleep(0.2)
+            self.assertEqual(w1.status, "running")
+            self.assertEqual(w3.status, "running")
+
+            # Cancelling without room_id when multiple turns run must refuse ambiguously
+            with self.assertRaises(ValueError):
+                turns.cancel()
+        finally:
+            turns.shutdown()
+
+
+class MultiRoomIsolationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmpdir = Path(self._tmp.name)
+        self.ws_a = self.tmpdir / "repo_a"
+        self.ws_b = self.tmpdir / "repo_b"
+        self.ws_a.mkdir()
+        self.ws_b.mkdir()
+        self.mock_codex = make_mock_codex(self.tmpdir)
+        self.data_dir = self.tmpdir / "plugin_data"
+        self.rooms = RoomManager(data_dir=self.data_dir)
+        self.turns = TurnManager(
+            codex_path=str(self.mock_codex),
+            allow_edits=True,
+            max_concurrent=3,
+        )
+        self.out_buf = io.BytesIO()
+        self.server = McpServer(
+            rooms=self.rooms,
+            turns=self.turns,
+            panel_html_path=ROOT / "ui" / "panel.html",
+            stdin=io.BytesIO(),
+            stdout=self.out_buf,
+        )
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        os.environ.pop("MOCK_CODEX_MODE", None)
+        self._tmp.cleanup()
+
+    def _wait_reply(self, req_id: int, timeout: float = 10.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self.server._write_lock:
+                raw = self.out_buf.getvalue()
+            for line in raw.decode("utf-8").splitlines():
+                if not line.strip():
+                    continue
+                msg = json.loads(line)
+                if msg.get("id") == req_id:
+                    return msg
+            time.sleep(0.05)
+        self.fail(f"Timed out waiting for reply id={req_id}")
+
+    def test_session_isolation_default_reuse_and_multi_room_in_one_session(self) -> None:
+        os.environ["MOCK_CODEX_MODE"] = "success"
+
+        # 1. Conversation A runs two turns -> defaults to reusing the SAME single room
+        write_session_context(self.data_dir, conversation_id="conv-aaaa-1111", workspace_paths=[str(self.ws_a)])
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "agent_turn", "arguments": {"message": "turn 1 in A", "workspace": str(self.ws_a)}},
+        })
+        r1 = self._wait_reply(1)["result"]["structuredContent"]
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "agent_turn", "arguments": {"message": "turn 2 in A", "workspace": str(self.ws_a)}},
+        })
+        r2 = self._wait_reply(2)["result"]["structuredContent"]
+        self.assertEqual(r1["room_id"], r2["room_id"])
+
+        # 2. Conversation A explicitly opens a SECOND room via new_room=True
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "agent_turn",
+                "arguments": {"message": "perf audit", "workspace": str(self.ws_a), "new_room": True, "room_title": "性能审查"},
+            },
+        })
+        r3 = self._wait_reply(3)["result"]["structuredContent"]
+        self.assertNotEqual(r3["room_id"], r1["room_id"])
+        self.assertEqual(r3["room_title"], "性能审查")
+
+        # 3. Conversation B opens panel -> sees ZERO rooms from Conversation A!
+        write_session_context(self.data_dir, conversation_id="conv-bbbb-2222", workspace_paths=[str(self.ws_b)])
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "agent_panel", "arguments": {}},
+        })
+        panel_b = self._wait_reply(4)["result"]["structuredContent"]
+        self.assertIsNone(panel_b["room_id"])
+        self.assertEqual(panel_b["rooms"], [])
+        self.assertEqual(panel_b["events"], [])
+
+        # 4. Global scope='all' sees both of Conversation A's rooms!
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "agent_rooms", "arguments": {"scope": "all"}},
+        })
+        all_rooms = self._wait_reply(5)["result"]["structuredContent"]["rooms"]
+        self.assertEqual(len(all_rooms), 2)
+        self.assertEqual({r["room_id"] for r in all_rooms}, {r1["room_id"], r3["room_id"]})
+
+    def test_legacy_events_jsonl_migrates_once_into_room(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "legacy_data"
+            d.mkdir()
+            write_session_context(d, conversation_id="f9c49154-ba58-47e6-8b80-cd7f3f78a238", workspace_paths=[str(self.ws_a)])
+            legacy_lines = [
+                json.dumps({"turn": "对话 f9c49154", "actor": "Antigravity", "kind": "消息", "title": "hi", "detail": "hello", "time": "2026-12-10T03:00:00Z"}),
+                json.dumps({"turn": "轮次 abc", "actor": "插件", "kind": "状态", "title": "已连接 Codex 会话", "detail": f"thread_id: 11111111-2222-3333-4444-555555555555\nworkspace: {self.ws_a}", "time": "2026-12-10T03:00:01Z"}),
+                json.dumps({"turn": "轮次 abc", "actor": "Codex", "kind": "消息", "title": "回复", "detail": "world", "time": "2026-12-10T03:00:02Z"}),
+            ]
+            (d / "events.jsonl").write_text("\n".join(legacy_lines) + "\n", encoding="utf-8")
+
+            rm = RoomManager(data_dir=d)
+            selected, visible = rm.resolve_panel_view(conversation_id="f9c49154-ba58-47e6-8b80-cd7f3f78a238", scope="session")
+            self.assertIsNotNone(selected)
+            assert selected is not None
+            self.assertEqual(selected["room_id"], "rm-legacy")
+            self.assertEqual(selected["thread_id"], "11111111-2222-3333-4444-555555555555")
+            self.assertEqual(len(visible), 1)
+            self.assertEqual(rm.get_store("rm-legacy").snapshot(after_rev=0)["total"], 3)
+            self.assertFalse((d / "events.jsonl").exists())
+            self.assertTrue((d / "events.jsonl.migrated").exists())
+
+    def test_stable_tab_order_sidecar_isolation_pretool_and_cancel_ipc(self) -> None:
+        os.environ["MOCK_CODEX_MODE"] = "success"
+        panel_api = str(ROOT / "scripts" / "panel_api.py")
+        pretool_script = str(ROOT / "scripts" / "hook_pretool.py")
+        hook_script = str(ROOT / "scripts" / "hook_report.py")
+        env = dict(os.environ)
+        env["PLUGIN_DATA"] = str(self.data_dir)
+
+        # 1. Exact PreToolUse correlation binds Conv A even if Conv B updated session_context LAST!
+        write_session_context(self.data_dir, conversation_id="conv-b", workspace_paths=[str(self.ws_b)])
+        turn_args_a = {"message": "first room in A", "workspace": str(self.ws_a)}
+        p_pre = subprocess.run(
+            [sys.executable, pretool_script],
+            input=json.dumps({
+                "conversationId": "conv-a",
+                "workspacePaths": [str(self.ws_a)],
+                "cwd": str(self.ws_a),
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "agent-room_agent-room",
+                        "ToolName": "agent_turn",
+                        "Arguments": turn_args_a,
+                    },
+                },
+            }),
+            text=True,
+            capture_output=True,
+            env=env,
+            check=True,
+        )
+        self.assertEqual(json.loads(p_pre.stdout), {})
+        # Overwrite last_conversation_id with conv-b right before MCP executes — PreToolUse MUST still win!
+        write_session_context(self.data_dir, conversation_id="conv-b", workspace_paths=[str(self.ws_b)])
+
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {"name": "agent_turn", "arguments": turn_args_a},
+        })
+        r1 = self._wait_reply(10)["result"]["structuredContent"]
+        self.assertEqual(self.rooms.get_room(r1["room_id"])["conversation_id"], "conv-a")
+        time.sleep(0.02)
+
+        # 2. Sidecar `+` creates room 2 strictly for conv-a via panel_api.py (`started=False`)
+        p_create = subprocess.run(
+            [sys.executable, panel_api, "create", "--data-dir", str(self.data_dir), "--conversation-id", "conv-a", "--workspace", self.ws_a.as_uri()],
+            text=True, capture_output=True, check=True,
+        )
+        c_res = json.loads(p_create.stdout)
+        self.assertTrue(c_res["ok"])
+        r2_id = c_res["room_id"]
+        self.assertNotEqual(r2_id, r1["room_id"])
+        self.assertEqual(c_res["room"]["title"], "repo_a #2")
+        self.assertFalse(c_res["room"]["started"])
+
+        # 3. Unstarted empty room MUST NOT capture unrelated PostToolUse hook events!
+        subprocess.run(
+            [sys.executable, hook_script],
+            input=json.dumps({
+                "conversationId": "conv-a",
+                "cwd": str(self.ws_a),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "echo ignored-before-codex"}},
+            }),
+            text=True, capture_output=True, env=env, check=True,
+        )
+        self.assertEqual(self.rooms.get_store(r2_id).snapshot(after_rev=0)["total"], 0)
+
+        # 4. Subsequent agent_turn in conv-a automatically lands in r2 and marks it started=True!
+        turn_args_a2 = {"message": "runs in new ui room", "workspace": str(self.ws_a)}
+        subprocess.run(
+            [sys.executable, pretool_script],
+            input=json.dumps({
+                "conversationId": "conv-a",
+                "workspacePaths": [str(self.ws_a)],
+                "toolCall": {"name": "agent-room_agent_turn", "args": turn_args_a2},
+            }),
+            text=True, capture_output=True, env=env, check=True,
+        )
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": {"name": "agent_turn", "arguments": turn_args_a2},
+        })
+        r2_turn = self._wait_reply(12)["result"]["structuredContent"]
+        self.assertEqual(r2_turn["room_id"], r2_id)
+        self.assertTrue(self.rooms.get_room(r2_id)["started"])
+
+        # 5. Focusing back on r1 via panel_api.py succeeds & preserves stable [r1, r2] tab order!
+        p_focus = subprocess.run(
+            [sys.executable, panel_api, "focus", "--data-dir", str(self.data_dir), "--conversation-id", "conv-a", "--room-id", r1["room_id"]],
+            text=True, capture_output=True, check=True,
+        )
+        self.assertTrue(json.loads(p_focus.stdout)["focused"])
+
+        # Cross-conversation focus MUST fail
+        p_bad_focus = subprocess.run(
+            [sys.executable, panel_api, "focus", "--data-dir", str(self.data_dir), "--conversation-id", "conv-b", "--room-id", r1["room_id"]],
+            text=True, capture_output=True, check=True,
+        )
+        self.assertFalse(json.loads(p_bad_focus.stdout)["ok"])
+
+        # 6. Verify Sidecar store.mjs strict per-conversation snapshot & zero leakage!
+        node_bin = shutil.which("node")
+        if node_bin:
+            store_mjs = (ROOT / "sidecars" / "agent_panel" / "store.mjs").as_uri()
+            node_check = f"""
+import assert from 'node:assert';
+import {{ SidecarRoomStore }} from {json.dumps(store_mjs)};
+const st = new SidecarRoomStore({json.dumps(str(self.data_dir))});
+// Missing conversationId -> strictly empty
+const sNone = st.getSnapshot({{ conversationId: '' }});
+assert.strictEqual(sNone.room_id, null);
+assert.strictEqual(sNone.rooms.length, 0);
+// Unrelated conversation conv-b -> strictly empty (NEVER leaks conv-a!)
+const sB = st.getSnapshot({{ conversationId: 'conv-b' }});
+assert.strictEqual(sB.room_id, null);
+assert.strictEqual(sB.rooms.length, 0);
+// conv-a sees strictly [r1, r2] in stable creation order with r1 focused
+const sA = st.getSnapshot({{ conversationId: 'conv-a' }});
+assert.deepStrictEqual(sA.rooms.map(r => r.room_id), [{json.dumps(r1["room_id"])}, {json.dumps(r2_id)}]);
+assert.strictEqual(sA.room_id, {json.dumps(r1["room_id"])});
+assert.ok(sA.events.length > 0);
+// Incremental poll returns 0 new events when rev matches
+const sA2 = st.getSnapshot({{ conversationId: 'conv-a', roomId: sA.room_id, afterRev: sA.rev, epoch: sA.epoch }});
+assert.strictEqual(sA2.reset, false);
+assert.strictEqual(sA2.events.length, 0);
+console.log('SIDECAR_STORE_OK');
+"""
+            p_node = subprocess.run([node_bin, "--input-type=module", "-e", node_check], text=True, capture_output=True, check=True)
+            self.assertIn("SIDECAR_STORE_OK", p_node.stdout)
+
+        # 7. Cross-process cancel signal written by panel_api.py terminates running Codex turn!
+        os.environ["MOCK_CODEX_MODE"] = "slow"
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": 19, "method": "tools/call",
+            "params": {"name": "agent_turn", "arguments": {"message": "slow cancel test", "workspace": str(self.ws_a), "room_id": r1["room_id"], "wait_seconds": 0}},
+        })
+        self._wait_reply(19)
+        time.sleep(0.3)
+        self.assertTrue((self.data_dir / "live_state.json").is_file())
+        p_cancel = subprocess.run(
+            [sys.executable, panel_api, "cancel", "--data-dir", str(self.data_dir), "--conversation-id", "conv-a", "--room-id", r1["room_id"]],
+            text=True, capture_output=True, check=True,
+        )
+        self.assertTrue(json.loads(p_cancel.stdout)["cancelled"])
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and self.turns.is_room_running(r1["room_id"]):
+            time.sleep(0.05)
+        self.assertFalse(self.turns.is_room_running(r1["room_id"]))
+
+
+class McpServerAndHttpTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmpdir = Path(self._tmp.name)
+        self.workspace = self.tmpdir / "proj"
+        self.workspace.mkdir()
+        self.mock_codex = make_mock_codex(self.tmpdir)
+        self.events = EventStore(data_dir=self.tmpdir / "data")
+        self.turns = TurnManager(
+            self.events,
+            default_workspace=self.workspace,
+            codex_path=str(self.mock_codex),
+            allow_edits=True,
+        )
+        self.out_buf = io.BytesIO()
+        self.server = McpServer(
+            events=self.events,
+            turns=self.turns,
+            panel_html_path=ROOT / "ui" / "panel.html",
+            stdin=io.BytesIO(),
+            stdout=self.out_buf,
+        )
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        for k in ("MOCK_CODEX_MODE", "MOCK_CODEX_MARKER"):
+            os.environ.pop(k, None)
+        self._tmp.cleanup()
+
+    def _messages(self):
+        with self.server._write_lock:
+            raw = self.out_buf.getvalue()
+        lines = [line for line in raw.decode("utf-8").splitlines() if line.strip()]
+        return [json.loads(line) for line in lines]
+
+    def test_initialize_tools_resources_and_null_and_malformed_id_guards(self) -> None:
+        self.server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})
+        self.server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": None})
+        self.server.handle_message({"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
+        self.server.handle_message({"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": APP_RESOURCE_URI}})
+        self.server.handle_message({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "room_report", "arguments": None}})
+        self.server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "room_report", "arguments": {"kind": "消息", "title": "方案", "detail": "ok", "turn": ""}},
+            }
+        )
+        # Malformed unhashable IDs must not crash the server!
+        self.server.handle_message({"jsonrpc": "2.0", "id": ["bad"], "method": "ping"})
+        self.server.handle_message({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": {"bad": 1}}})
+        self.server.handle_message({"jsonrpc": "2.0", "id": 7, "method": "ping"})
+
+        all_msgs = self._messages()
+        msgs = {m["id"]: m for m in all_msgs if m.get("id") is not None}
+        self.assertEqual(msgs[1]["result"]["capabilities"], {"tools": {}, "resources": {}})
+
+        tools = {t["name"]: t for t in msgs[2]["result"]["tools"]}
+        self.assertIn("agent_panel", tools)
+        # No global sidebar or duplicate MCP App entrypoint — UI is served solely by the per-conversation Sidecar
+        self.assertNotIn("_meta", tools["agent_panel"])
+
+        res_list = msgs[3]["result"]["resources"]
+        self.assertEqual(res_list[0]["uri"], APP_RESOURCE_URI)
+        self.assertEqual(res_list[0]["mimeType"], APP_MIME_TYPE)
+
+        html_content = msgs[4]["result"]["contents"][0]["text"]
+        self.assertIn("window.sidecar", html_content)
+
+        self.assertEqual(msgs[5]["error"]["code"], -32602)
+        self.assertEqual(msgs[6]["result"]["content"][0]["text"], "已记录")
+        self.assertEqual(self.events.snapshot(after_rev=0)["events"][-1]["turn"], "桌面对话")
+
+        # Server returned -32600 for invalid id=[] and stayed alive for ping id=7
+        self.assertTrue(any(m.get("id") is None and m.get("error", {}).get("code") == -32600 for m in all_msgs))
+        self.assertEqual(msgs[7]["result"], {})
+
+    def test_mcp_cancellation_suppresses_reply(self) -> None:
+        os.environ["MOCK_CODEX_MODE"] = "slow"
+        self.server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {"name": "agent_turn", "arguments": {"message": "slow work"}},
+            }
+        )
+        time.sleep(0.3)
+        self.server.handle_message(
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 99}}
+        )
+        time.sleep(0.6)
+        self.assertFalse(any(m.get("id") == 99 for m in self._messages()))
+
+    def test_cancel_during_roots_list_prevents_codex_launch(self) -> None:
+        marker = self.tmpdir / "codex_launched.marker"
+        os.environ["MOCK_CODEX_MODE"] = "success"
+        os.environ["MOCK_CODEX_MARKER"] = str(marker)
+        turns_no_default = TurnManager(
+            self.events,
+            default_workspace=None,
+            codex_path=str(self.mock_codex),
+            allow_edits=True,
+        )
+        out_buf = io.BytesIO()
+        srv = McpServer(
+            events=self.events,
+            turns=turns_no_default,
+            panel_html_path=ROOT / "ui" / "panel.html",
+            stdin=io.BytesIO(),
+            stdout=out_buf,
+        )
+        try:
+            srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25", "capabilities": {"roots": {}}},
+                }
+            )
+            srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "agent_turn", "arguments": {"message": "do edits", "mode": "work"}},
+                }
+            )
+            # Wait for server to emit roots/list
+            roots_req = None
+            for _ in range(40):
+                lines = [json.loads(l) for l in out_buf.getvalue().decode().splitlines() if l.strip()]
+                for m in lines:
+                    if m.get("method") == "roots/list":
+                        roots_req = m
+                        break
+                if roots_req:
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(roots_req)
+
+            # Cancel BEFORE replying to roots/list, then reply to roots/list
+            srv.handle_message({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}})
+            srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": roots_req["id"],
+                    "result": {"roots": [{"uri": self.workspace.as_uri(), "name": "proj"}]},
+                }
+            )
+            time.sleep(0.5)
+            self.assertFalse(marker.exists(), "Codex should NEVER launch after cancel during roots/list!")
+            self.assertIsNone(turns_no_default.active_summary())
+        finally:
+            srv.shutdown()
+
+    def test_no_progress_notifications_after_early_wait_return(self) -> None:
+        os.environ["MOCK_CODEX_MODE"] = "slow"
+        self.server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 55,
+                "method": "tools/call",
+                "params": {
+                    "name": "agent_turn",
+                    "arguments": {"message": "slow work", "wait_seconds": 0},
+                    "_meta": {"progressToken": "tok-early"},
+                },
+            }
+        )
+        # Wait for reply id=55
+        for _ in range(40):
+            if any(m.get("id") == 55 for m in self._messages()):
+                break
+            time.sleep(0.05)
+        # Let slow mock emit several tool events after reply
+        time.sleep(1.0)
+        self.turns.cancel()
+        time.sleep(0.3)
+
+        msgs = self._messages()
+        reply_idx = next(i for i, m in enumerate(msgs) if m.get("id") == 55)
+        post_reply_progress = [
+            m
+            for m in msgs[reply_idx + 1 :]
+            if m.get("method") == "notifications/progress" and m.get("params", {}).get("progressToken") == "tok-early"
+        ]
+        self.assertEqual(post_reply_progress, [])
+
+    def test_http_panel_auth_and_incremental_events(self) -> None:
+        meta, store = self.server.rooms.resolve_or_create_room(workspace=self.workspace)
+        store.add("轮次 1", "Antigravity", "消息", "hello", "world")
+        self.server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "agent_panel", "arguments": {"open_http": True, "room_id": meta["room_id"]}},
+            }
+        )
+        msg = self._messages()[-1]
+        url = msg["result"]["structuredContent"]["http_url"]
+        parsed = urlparse(url)
+        token = parsed.fragment
+        base = f"{parsed.scheme}://{parsed.netloc}"
+
+        opener = build_opener(ProxyHandler({}))
+
+        conn = http.client.HTTPConnection("127.0.0.1", parsed.port, timeout=5)
+        conn.putrequest("GET", "/", skip_host=True)
+        conn.putheader("Host", "evil.example:1234")
+        conn.endheaders()
+        self.assertEqual(conn.getresponse().status, 403)
+        conn.close()
+
+        with opener.open(base + "/") as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("Content-Security-Policy", resp.headers)
+            self.assertEqual(resp.headers["X-Frame-Options"], "DENY")
+
+        with self.assertRaises(HTTPError) as ctx:
+            opener.open(base + "/events")
+        self.assertEqual(ctx.exception.code, 403)
+
+        req = Request(f"{base}/events?room={meta['room_id']}&after=0", headers={"Authorization": "Bearer " + token})
+        with opener.open(req) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(data["total"], 1)
+
+        req2 = Request(
+            f"{base}/events?room={meta['room_id']}&after={data['rev']}&epoch={data['epoch']}",
+            headers={"Authorization": "Bearer " + token},
+        )
+        with opener.open(req2) as resp:
+            data2 = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(data2["events"], [])
+        self.assertFalse(data2["reset"])
+
+        req_clear = Request(f"{base}/clear?room={meta['room_id']}", method="POST", headers={"Authorization": "Bearer " + token})
+        with opener.open(req_clear) as resp:
+            cleared = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(cleared["cleared"])
+
+        req_create = Request(f"{base}/rooms?scope=all", method="POST", headers={"Authorization": "Bearer " + token})
+        with opener.open(req_create) as resp:
+            created = json.loads(resp.read().decode("utf-8"))
+        self.assertIsNotNone(created["room_id"])
+        self.assertNotEqual(created["room_id"], meta["room_id"])
+        self.assertEqual(len(created["rooms"]), 2)
+
+    def test_stdio_subprocess_roots_wait_status_and_clean_exit(self) -> None:
+        env = dict(os.environ)
+        env["MOCK_CODEX_MODE"] = "success"
+        data_dir = self.tmpdir / "sub_data"
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-u",
+                str(ROOT / "server.py"),
+                "--codex",
+                str(self.mock_codex),
+                "--data-dir",
+                str(data_dir),
+                "--allow-edits",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            def send(obj):
+                proc.stdin.write(json.dumps(obj) + "\n")
+                proc.stdin.flush()
+
+            def recv():
+                line = proc.stdout.readline()
+                self.assertTrue(line, "Server exited unexpectedly")
+                return json.loads(line)
+
+            send({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25", "capabilities": {"roots": {"listChanged": True}}},
+            })
+            self.assertEqual(recv()["id"], 1)
+
+            send({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "agent_turn",
+                    "arguments": {"message": "via roots", "mode": "review", "wait_seconds": 0},
+                    "_meta": {"progressToken": "tok-1"},
+                },
+            })
+            roots_req = recv()
+            self.assertEqual(roots_req["method"], "roots/list")
+            send({
+                "jsonrpc": "2.0",
+                "id": roots_req["id"],
+                "result": {"roots": [{"uri": self.workspace.as_uri(), "name": "proj"}]},
+            })
+
+            turn_resp = None
+            for _ in range(20):
+                msg = recv()
+                if msg.get("id") == 2:
+                    turn_resp = msg
+                    break
+            self.assertIsNotNone(turn_resp)
+            turn_id = turn_resp["result"]["structuredContent"]["turn_id"]
+
+            send({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "agent_status", "arguments": {"turn_id": turn_id, "wait_seconds": 10}},
+            })
+            status_resp = None
+            for _ in range(30):
+                msg = recv()
+                if msg.get("id") == 3:
+                    status_resp = msg
+                    break
+            self.assertIsNotNone(status_resp)
+            self.assertEqual(status_resp["result"]["structuredContent"]["status"], "completed")
+            self.assertIn("Mock reply for: via roots", status_resp["result"]["structuredContent"]["answer"])
+
+            proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=5), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+
+
+class HookReportTests(unittest.TestCase):
+    def test_hook_context_and_session_bound_redacted_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "plugin_data"
+            repo_dir = Path(tmp) / "my-project"
+            repo_dir.mkdir()
+            env = dict(os.environ)
+            env["PLUGIN_DATA"] = str(data_dir)
+            ctx_script = str(ROOT / "scripts" / "hook_context.py")
+            hook_script = str(ROOT / "scripts" / "hook_report.py")
+
+            # 0. PreInvocation hook records conversation context cleanly
+            pre_payload = {
+                "invocationNum": 0,
+                "conversationId": "abcdef12-3456-7890-abcd-ef1234567890",
+                "workspacePaths": [str(repo_dir)],
+                "cwd": str(repo_dir),
+            }
+            p_ctx = subprocess.run(
+                [sys.executable, ctx_script],
+                input=json.dumps(pre_payload),
+                text=True,
+                capture_output=True,
+                env=env,
+                check=True,
+            )
+            self.assertEqual(json.loads(p_ctx.stdout), {})
+            rooms = RoomManager(data_dir=data_dir)
+            self.assertEqual(rooms.resolve_conversation_id(workspace=repo_dir), "abcdef12-3456-7890-abcd-ef1234567890")
+
+            # 1. Conversation WITHOUT a Agent Room must be skipped cleanly!
+            unbound_payload = {
+                "conversationId": "other-conv-no-room",
+                "cwd": str(repo_dir),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "echo ignored"}},
+            }
+            p_unb = subprocess.run(
+                [sys.executable, hook_script],
+                input=json.dumps(unbound_payload),
+                text=True,
+                capture_output=True,
+                env=env,
+                check=True,
+            )
+            self.assertEqual(json.loads(p_unb.stdout), {})
+
+            # Bind a Agent Room for conversation abcdef12-...
+            room_meta, store = rooms.resolve_or_create_room(
+                workspace=repo_dir,
+                conversation_id="abcdef12-3456-7890-abcd-ef1234567890",
+            )
+
+            # 2. Bound conversation records redacted tool event into THAT room only
+            payload = {
+                "conversationId": "abcdef12-3456-7890-abcd-ef1234567890",
+                "lastUserInput": "Run the integration tests",
+                "cwd": str(repo_dir),
+                "error": "exit status 1: auth failed with DB_PASSWORD=err_secret_val and X-API-Key: err_key_999",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "toolSummary": "Run tests",
+                        "CommandLine": (
+                            "DB_PASSWORD=db_secret_pass curl --user alice:hunter2 "
+                            "-H 'X-API-Key: header_secret_xyz' "
+                            "-H 'Authorization: Bearer super_secret_token_99999' "
+                            "https://admin:urlpass123@example.com/api"
+                        ),
+                        "api_key": "sk-verysecretkey1234567890",
+                        "Content": "x" * 5000,
+                    },
+                },
+            }
+            proc = subprocess.run(
+                [sys.executable, hook_script],
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                env=env,
+                check=True,
+            )
+            self.assertEqual(json.loads(proc.stdout), {})
+
+            for noisy_payload in (
+                {"conversationId": "abcdef12-3456-7890-abcd-ef1234567890", "toolCall": {"name": "agent-room_agent_turn", "args": {"message": "hi"}}},
+                {
+                    "conversationId": "abcdef12-3456-7890-abcd-ef1234567890",
+                    "toolCall": {
+                        "name": "call_mcp_tool",
+                        "args": {"ServerName": "agent-room_agent-room", "ToolName": "agent_status", "Arguments": {}},
+                    },
+                },
+                {"conversationId": "abcdef12-3456-7890-abcd-ef1234567890", "toolCall": {"name": "update_focus", "args": {"focus": "Waiting for Codex"}}},
+                {"conversationId": "abcdef12-3456-7890-abcd-ef1234567890", "toolCall": {"name": "update_steps", "args": {"steps": []}}},
+                {
+                    "conversationId": "abcdef12-3456-7890-abcd-ef1234567890",
+                    "toolCall": {
+                        "name": "read_file",
+                        "args": {"Path": "/home/jewel/.gemini/antigravity/mcp/agent-room_agent-room/agent_turn.json"},
+                    },
+                },
+            ):
+                p_skip = subprocess.run(
+                    [sys.executable, hook_script],
+                    input=json.dumps(noisy_payload),
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=True,
+                )
+                self.assertEqual(json.loads(p_skip.stdout), {})
+
+            proc3 = subprocess.run(
+                [sys.executable, hook_script],
+                input="{not valid json",
+                text=True,
+                capture_output=True,
+                env=env,
+                check=True,
+            )
+            self.assertEqual(json.loads(proc3.stdout), {})
+
+            events = store.snapshot(after_rev=0)["events"]
+            self.assertEqual(len(events), 1)
+            serialized = json.dumps(events[0], ensure_ascii=False)
+            for leaked in (
+                "super_secret_token_99999",
+                "sk-verysecretkey1234567890",
+                "db_secret_pass",
+                "hunter2",
+                "header_secret_xyz",
+                "urlpass123",
+                "err_secret_val",
+                "err_key_999",
+            ):
+                self.assertNotIn(leaked, serialized)
+            self.assertIn("[REDACTED]", serialized)
+            self.assertIn("<5000 chars>", serialized)
+            self.assertEqual(events[0]["meta"]["exit_code"], 1)
+            self.assertEqual(events[0]["meta"]["summary"], "Ran tests")
+            self.assertEqual(events[0]["meta"]["room_id"], room_meta["room_id"])
+
+
+class FrontendPanelTests(unittest.TestCase):
+    def test_panel_html_safety_and_js_state_machine(self) -> None:
+        html = (ROOT / "ui" / "panel.html").read_text(encoding="utf-8")
+        # Security & UX invariants requested by user (strict per-conversation Sidecar, zero global/history toggles)
+        self.assertNotIn("innerHTML", html)
+        self.assertNotIn("window.prompt", html)
+        self.assertNotIn("step-running-dot", html)
+        self.assertNotIn("@keyframes pulse", html)
+        self.assertNotIn("turn-divider", html)
+        self.assertNotIn("msg-bubble", html)
+        self.assertNotIn("msg-tag", html)
+        self.assertNotIn("scopeToggleBtn", html)
+        self.assertNotIn("viewAllRoomsBtn", html)
+        # Official Antigravity + OpenAI Codex SVG paths embedded + Sidecar per-conversation controls
+        self.assertIn("M19.94 20.59c1.09.82", html)
+        self.assertIn("M8.086.457a6.105 6.105", html)
+        self.assertIn("window.sidecar.conversationId", html)
+        self.assertIn("newRoomBtn", html)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not available for JS state-machine execution")
+
+        m = re.search(r"<script>(.*)</script>", html, re.DOTALL)
+        self.assertIsNotNone(m)
+        script_src = m.group(1)
+
+        harness = (
+            script_src
+            + r"""
+const assert = require('assert');
+
+// 1. Snapshot state machine invariants (including room switching!)
+let st = { roomId: null, epoch: null, rev: 0 };
+let d1 = decideSnapshotUpdate(st, { room_id: 'rm-1', epoch: 1, rev: 50, latest_rev: 80, reset: true, has_more: true, events: [] });
+assert.strictEqual(d1.accept, true);
+assert.strictEqual(d1.reset, true);
+assert.strictEqual(d1.nextRoomId, 'rm-1');
+assert.strictEqual(d1.nextRev, 50);
+assert.strictEqual(d1.hasMore, true);
+st = { roomId: d1.nextRoomId, epoch: d1.nextEpoch, rev: d1.nextRev };
+
+let d2 = decideSnapshotUpdate(st, { room_id: 'rm-1', epoch: 1, rev: 80, latest_rev: 80, reset: false, has_more: false, events: [{id: 51}] });
+assert.strictEqual(d2.accept, true);
+assert.strictEqual(d2.reset, false);
+assert.strictEqual(d2.nextRev, 80);
+st = { roomId: d2.nextRoomId, epoch: d2.nextEpoch, rev: d2.nextRev };
+
+assert.strictEqual(decideSnapshotUpdate(st, { room_id: 'rm-1', epoch: 1, rev: 40, latest_rev: 40, reset: false, events: [{id: 1}] }).accept, false);
+assert.strictEqual(decideSnapshotUpdate(st, { room_id: 'rm-1', epoch: 1, rev: 50, latest_rev: 80, reset: true, events: [{id: 1}] }).accept, false);
+
+// Switching to a different room cleanly resets DOM and adopts new room cursor
+let dSwitch = decideSnapshotUpdate(st, { room_id: 'rm-2', epoch: 1, rev: 12, latest_rev: 12, reset: true, events: [{id: 1}] });
+assert.strictEqual(dSwitch.accept, true);
+assert.strictEqual(dSwitch.reset, true);
+assert.strictEqual(dSwitch.nextRoomId, 'rm-2');
+assert.strictEqual(dSwitch.nextRev, 12);
+st = { roomId: dSwitch.nextRoomId, epoch: dSwitch.nextEpoch, rev: dSwitch.nextRev };
+
+let dClear = decideSnapshotUpdate(st, { room_id: 'rm-2', epoch: 2, rev: 5, latest_rev: 5, reset: true, events: [] });
+assert.strictEqual(dClear.accept, true);
+assert.strictEqual(dClear.reset, true);
+assert.strictEqual(dClear.nextEpoch, 2);
+assert.strictEqual(dClear.nextRev, 5);
+st = { roomId: dClear.nextRoomId, epoch: dClear.nextEpoch, rev: dClear.nextRev };
+
+assert.strictEqual(decideSnapshotUpdate(st, { room_id: 'rm-2', epoch: 1, rev: 999, reset: false, events: [] }).accept, false);
+
+// 2. Tool category classification & Worked for labels & legacy noise filtering
+assert.strictEqual(classifyToolCategory({ meta: { tool_kind: 'command_execution' } }).label, 'Ran commands');
+assert.strictEqual(classifyToolCategory({ meta: { tool_kind: 'file_change' } }).label, 'Files & edits');
+assert.strictEqual(classifyToolCategory({ meta: { tool_kind: 'mcp_tool_call' } }).label, 'Tool calls');
+assert.strictEqual(formatWorkedLabel(0.2, false), 'Worked for <1s');
+assert.strictEqual(formatWorkedLabel(18.4, false), 'Worked for 18s');
+assert.strictEqual(formatWorkedLabel(182, false), 'Worked for 3m');
+assert.strictEqual(formatWorkedLabel(0, true), 'Working…');
+assert.strictEqual(formatWorkedLabel(125, true), 'Working · 2m');
+assert.strictEqual(isNoiseToolEvent({ actor: 'Antigravity', kind: '工具', title: '自动捕获 · 完成 · update_focus', detail: '{}' }), true);
+assert.strictEqual(isNoiseToolEvent({ actor: 'Antigravity', kind: '工具', title: '自动捕获 · 完成 · call_mcp_tool', detail: '{"args":{"ToolName":"agent_status"}}' }), true);
+assert.strictEqual(isNoiseToolEvent({ actor: 'Antigravity', kind: '工具', title: '自动捕获 · 完成 · run_command · pytest', detail: '{}' }), false);
+assert.strictEqual(isNoiseToolEvent({ actor: 'Codex', kind: '工具', title: '完成 · command_execution · pytest', detail: '{}' }), false);
+
+// Active work duration ignores idle gaps > 90s between separate turns (prevents Worked for 56m inflation!)
+const activeSecs = computeActiveWorkSeconds([
+  { time: '2026-12-10T03:00:00Z', updated_at: '2026-12-10T03:00:10Z' },
+  { time: '2026-12-10T03:00:15Z', updated_at: '2026-12-10T03:00:20Z' },
+  { time: '2026-12-10T03:56:00Z', updated_at: '2026-12-10T03:56:05Z' },
+], null);
+assert.strictEqual(activeSecs, 25);
+
+// 3. Markdown block parser preserves ordered list numbering across multi-line indented items & headings!
+const sampleReview = [
+  '## 高',
+  '',
+  '1. **取消或超时后，子进程可能继续运行。**  ',
+  '   证据：[src/agent_runner.py:172](/home/jewel/github/antigravity-agent-room/src/agent_runner.py:172)、[src/agent_runner.py:185](/home/jewel/github/antigravity-agent-room/src/agent_runner.py:185)。  ',
+  '   修复：清理整个进程树。',
+  '',
+  '2. **启动阶段收到取消通知。**  ',
+  '   证据：[src/server.py:530](/home/jewel/github/antigravity-agent-room/src/server.py:530)。  ',
+  '   修复：重新检查取消状态。',
+  '',
+  '## 中',
+  '',
+  '3. **钩子会持久化凭据。**  ',
+  '   证据：[scripts/hook_report.py:35](/home/jewel/github/antigravity-agent-room/scripts/hook_report.py:35)。',
+  '',
+  '| 字段 | 说明 |',
+  '| --- | --- |',
+  '| `rev` | 游标 |',
+].join('\n');
+
+const blocks = parseMarkdownBlocks(sampleReview);
+assert.strictEqual(blocks[0].type, 'heading');
+assert.strictEqual(blocks[0].text, '高');
+assert.strictEqual(blocks[1].type, 'ol');
+assert.strictEqual(blocks[1].start, 1);
+assert.strictEqual(blocks[1].items.length, 2);
+assert.strictEqual(blocks[1].items[0].value, 1);
+assert.strictEqual(blocks[1].items[1].value, 2);
+assert.ok(blocks[1].items[0].raw.includes('证据：'));
+assert.ok(blocks[1].items[0].raw.includes('修复：'));
+
+assert.strictEqual(blocks[2].type, 'heading');
+assert.strictEqual(blocks[2].text, '中');
+assert.strictEqual(blocks[3].type, 'ol');
+assert.strictEqual(blocks[3].start, 3);
+assert.strictEqual(blocks[3].items[0].value, 3);
+
+assert.strictEqual(blocks[4].type, 'table');
+assert.deepStrictEqual(blocks[4].headers, ['字段', '说明']);
+assert.strictEqual(blocks[4].rows.length, 1);
+
+// 4. Inline link & XSS URL classification
+const inlineTokens = parseInlineMarkdown('证据：[src/agent_runner.py:172](/home/jewel/github/antigravity-agent-room/src/agent_runner.py:172)、`ok`');
+const linkTok = inlineTokens.find(t => t.type === 'link');
+assert.ok(linkTok);
+assert.strictEqual(linkTok.label, 'src/agent_runner.py:172');
+const fileHref = classifyHref(linkTok.href);
+assert.strictEqual(fileHref.kind, 'file');
+assert.strictEqual(fileHref.uri, 'file:///home/jewel/github/antigravity-agent-room/src/agent_runner.py');
+
+assert.strictEqual(classifyHref('javascript:alert(1)').kind, 'blocked');
+assert.strictEqual(classifyHref('https://example.com').kind, 'web');
+
+console.log('JS_PANEL_TESTS_OK');
+"""
+        )
+        proc = subprocess.run([node_bin, "-e", harness], text=True, capture_output=True, check=True)
+        self.assertIn("JS_PANEL_TESTS_OK", proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

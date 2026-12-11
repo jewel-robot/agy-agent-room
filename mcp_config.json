@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "agent-room": {
+      "command": "python3",
+      "args": [
+        "-u",
+        "${PLUGIN_ROOT}/server.py",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "env": {
+        "AGENT_ROOM_ALLOW_EDITS": "true"
+      }
+    }
+  }
+}

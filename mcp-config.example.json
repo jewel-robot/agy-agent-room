@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "agent-room": {
+      "command": "python3",
+      "args": [
+        "-u",
+        "/path/to/antigravity-agent-room/server.py",
+        "--workspace",
+        "/path/to/your-project",
+        "--allow-edits"
+      ],
+      "env": {
+        "AGENT_ROOM_TIMEOUT": "600"
+      }
+    }
+  }
+}
