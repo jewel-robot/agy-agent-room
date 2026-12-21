@@ -49,7 +49,7 @@
 2. **Hooks 规范**：
    - `hooks.json` 必须位于插件根目录；`PreInvocation` 是扁平数组，`PreToolUse` / `PostToolUse` 是 `{matcher, hooks}` 分组数组。
    - 延迟加载的 MCP 工具在钩子中以 `toolCall.name == "call_mcp_tool"`、`args.ServerName` / `args.ToolName` / `args.Arguments` 形式出现，`PreToolUse` 与 `PostToolUse` 必须同时兼容直调和 `call_mcp_tool` 包装格式。
-   - `PreToolUse`（`scripts/hook_pretool.py`）在每次调用 `agent_turn` / `agent_providers` / `agent_rooms` / `agent_panel` / `room_report` 前把精确 `conversationId` 写入 `pending_calls.json`，MCP Server 立刻弹出消费——即使同一目录同时开多个对话也不会串台。**关键踩坑**：`PreToolUse` 若向 stdout 输出 `{}`（缺少 `decision` 字段）会被 Antigravity 视为拒绝调用（`tool call denied by pre-tool hook:`）；纯旁路观测型 `PreToolUse` 钩子必须保持 stdout 为空，既不拦截调用也不越权自动放行无关工具。
+   - `scripts/hook_pretool.py` 在 `PreToolUse` 阶段记录对话归属、工具名和参数签名。宿主提供 `toolCall.id` 时，插件生成一次性标识，通过 `decision=allow` 和 `overwrite` 将 `_agent_room_call_id` 传给 MCP，后续权限检查由宿主执行。包装调用需完整保留原 `Arguments`，因为宿主仅合并顶层字段。旧版无标识调用和其他插件的调用保持空输出。参见 [Antigravity Hook 协议][agent-room-hooks]。
    - `PostToolUse`（`scripts/hook_report.py`）必须过滤自身工具调用、`update_focus` / `update_steps` 等内部 UI 工具以及自身 MCP schema 文件读取，并对命令、错误文本、标题、参数做全方位凭据脱敏。
 3. **跨进程状态与文件安全**：
    - 所有数据目录使用 `0o700`、文件使用 `0o600`、`O_NOFOLLOW` / `lstat` 拒绝符号链接；写入统一使用临时文件 + `os.replace` 原子替换 + `fcntl.flock`（Windows 用 `msvcrt.locking`）跨进程锁。
@@ -68,3 +68,5 @@
 
 - **[`yetone/magpie`](https://github.com/yetone/magpie)**：多 Coding Agent 统一网关与控制中心
   - 重点参考：`internal/agent/agents.go`（Agent 注册表）、`internal/gui/assets/icons/`（`-color` 品牌色与单色 SVG 图标规范）、`internal/gui/client_icons_test.go`（图标覆盖测试守卫）。
+
+[agent-room-hooks]: https://antigravity.google/docs/hooks#pretooluse

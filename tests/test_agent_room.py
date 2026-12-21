@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import ProxyHandler, Request, build_opener
@@ -27,7 +28,10 @@ from src import agent_runner
 from src.agent_runner import TurnManager, build_child_env
 from src.events import EventStore, resolve_data_dir
 from src.providers import AgentRegistry
-from src.rooms import RoomManager, write_session_context
+from src.rooms import (
+    HOOK_CALL_ID, RoomManager, hash_tool_call, lookup_active_room_for_conversation,
+    record_pending_call, write_session_context,
+)
 from src.server import APP_MIME_TYPE, APP_RESOURCE_URI, McpServer
 
 
@@ -340,6 +344,64 @@ class AgentRunnerTests(unittest.TestCase):
         self.assertEqual(len(tool_events), 1)
         self.assertIn("完成 · command_execution", tool_events[0]["title"])
         self.assertEqual(tool_events[0]["meta"]["command"], "pytest")
+
+    def test_pipe_close_error_does_not_interrupt_turn_cleanup(self) -> None:
+        turns = TurnManager(self.events, default_workspace=self.workspace, codex_path=str(self.mock_codex))
+        real_popen = subprocess.Popen
+        launched = []
+
+        def launch(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            close = process.stdout.close
+
+            def close_with_error():
+                close()
+                raise OSError("pipe close error")
+
+            process.stdout.close = close_with_error
+            launched.append((turns.get_turn(), kwargs["stderr"]))
+            return process
+
+        def fail_registration(agent):
+            raise RuntimeError("room commit failed")
+
+        with patch.object(agent_runner.subprocess, "Popen", side_effect=launch):
+            with self.assertLogs("src.agent_runner", level="WARNING") as warnings:
+                with self.assertRaisesRegex(RuntimeError, "room commit failed"):
+                    turns.start_turn({"message": "startup"}, on_process_started=fail_registration)
+                failed, diag = launched[0]
+                self.assertTrue(diag.closed)
+                self.assertTrue(failed.done_event.is_set())
+                self.assertEqual(failed.error, "room commit failed")
+                self.assertIsNone(turns.get_turn(turn_id=failed.turn_id))
+                self.assertEqual(turns.recent_turns(), [])
+                self.assertFalse(turns.is_room_running("default"))
+
+                completed = turns.start_turn({"message": "normal"})
+                self.assertTrue(completed.done_event.wait(5))
+                self.assertEqual(completed.status, "completed")
+                self.assertIsNone(completed.process)
+                self.assertFalse(turns.is_room_running("default"))
+            self.assertEqual(sum("pipe close error" in line for line in warnings.output), 2)
+
+    def test_cancel_while_spawning_uses_short_grace_period(self) -> None:
+        turns = TurnManager(self.events, default_workspace=self.workspace, codex_path=str(self.mock_codex))
+        real_popen = subprocess.Popen
+        cancel = threading.Event()
+
+        def launch(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            cancel.set()
+            return process
+
+        with patch.object(agent_runner.subprocess, "Popen", side_effect=launch), patch.object(
+            agent_runner, "terminate_process", wraps=agent_runner.terminate_process
+        ) as stop:
+            with self.assertRaises(agent_runner.TurnCancelledError):
+                turns.start_turn({"message": "cancel"}, is_cancelled_cb=cancel.is_set)
+            self.assertEqual(stop.call_args.kwargs["grace_seconds"], 0.3)
+            self.assertIsNotNone(stop.call_args.args[0].poll())
+        self.assertEqual(turns.active_summaries(), [])
 
     def test_transient_reconnect_error_does_not_fail_turn(self) -> None:
         os.environ["MOCK_CODEX_MODE"] = "transient_error"
@@ -788,6 +850,540 @@ console.log('SIDECAR_STORE_OK');
             time.sleep(0.05)
         self.assertFalse(self.turns.is_room_running(r1["room_id"]))
 
+    def test_cross_conversation_status_cancel_and_room_hijack_blocked(self) -> None:
+        os.environ["MOCK_CODEX_MODE"] = "slow"
+        pretool_script = str(ROOT / "scripts" / "hook_pretool.py")
+        env = dict(os.environ)
+        env["PLUGIN_DATA"] = str(self.data_dir)
+
+        def run_pretool(conv_id: str, tool_name: str, args: dict, ws: Path) -> dict:
+            proc = subprocess.run(
+                [sys.executable, pretool_script],
+                input=json.dumps({
+                    "conversationId": conv_id,
+                    "workspacePaths": [str(ws)],
+                    "cwd": str(ws),
+                    "toolCall": {
+                        "name": "call_mcp_tool",
+                        "id": "host-tool-id",
+                        "args": {
+                            "ServerName": "agent-room_agent-room",
+                            "ToolName": tool_name,
+                            "Arguments": args,
+                        },
+                    },
+                }),
+                text=True,
+                capture_output=True,
+                env=env,
+                check=True,
+            )
+
+            decision = json.loads(proc.stdout)
+            self.assertEqual(decision["decision"], "allow")
+            forwarded = decision["overwrite"]["Arguments"]
+            self.assertEqual({k: v for k, v in forwarded.items() if k != HOOK_CALL_ID}, args)
+            return forwarded
+
+        # 1. Conversation A starts a slow Codex turn
+        turn_a_args = {"message": "conv A slow turn", "workspace": str(self.ws_a), "wait_seconds": 0}
+        turn_a_args = run_pretool("conv-a-iso", "agent_turn", turn_a_args, self.ws_a)
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": 101, "method": "tools/call",
+            "params": {"name": "agent_turn", "arguments": turn_a_args},
+        })
+        turn_a = self._wait_reply(101)["result"]["structuredContent"]
+        room_a = turn_a["room_id"]
+        turn_a_id = turn_a["turn_id"]
+        time.sleep(0.3)
+        self.assertTrue(self.turns.is_room_running(room_a))
+
+        # 2. Conversation B (even on the SAME workspace!) checks rooms, status, cancel, and room hijack
+        rooms_args = run_pretool("conv-b-iso", "agent_rooms", {}, self.ws_a)
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": 102, "method": "tools/call",
+            "params": {"name": "agent_rooms", "arguments": rooms_args},
+        })
+        self.assertEqual(self._wait_reply(102)["result"]["structuredContent"]["rooms"], [])
+
+        # All agent_status queries from Conv B MUST return found=False & active_turns=[]
+        req_id = 103
+        for status_args in (
+            {},
+            {"turn_id": turn_a_id},
+            {"room_id": room_a},
+            {"agent": "codex"},
+            {"wait_seconds": 2},
+        ):
+            status_args = run_pretool("conv-b-iso", "agent_status", status_args, self.ws_a)
+            self.server.handle_message({
+                "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                "params": {"name": "agent_status", "arguments": status_args},
+            })
+            st_sc = self._wait_reply(req_id)["result"]["structuredContent"]
+            self.assertFalse(st_sc["found"], f"Conv B leaked status for {status_args}")
+            self.assertEqual(st_sc["active_turns"], [], f"Conv B leaked active_turns for {status_args}")
+            req_id += 1
+
+        # All agent_cancel calls from Conv B MUST fail to cancel Conv A's turn
+        for cancel_args in (
+            {},
+            {"turn_id": turn_a_id},
+            {"room_id": room_a},
+            {"agent": "codex"},
+        ):
+            cancel_args = run_pretool("conv-b-iso", "agent_cancel", cancel_args, self.ws_a)
+            self.server.handle_message({
+                "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                "params": {"name": "agent_cancel", "arguments": cancel_args},
+            })
+            c_sc = self._wait_reply(req_id)["result"]["structuredContent"]
+            self.assertFalse(c_sc["cancelled"], f"Conv B cancelled Conv A via {cancel_args}!")
+            req_id += 1
+        self.assertTrue(self.turns.is_room_running(room_a))
+
+        # MCP UI cancel & cross-conversation agent_turn / room_report targeting room_a MUST be blocked
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+            "params": {"name": "agent_room_cancel", "arguments": {"room_id": room_a, "conversation_id": "conv-b-iso"}},
+        })
+        self.assertFalse(self._wait_reply(req_id)["result"]["structuredContent"]["cancelled"])
+        req_id += 1
+
+        hijack_args = {"message": "hijack", "workspace": str(self.ws_a), "room_id": room_a}
+        hijack_args = run_pretool("conv-b-iso", "agent_turn", hijack_args, self.ws_a)
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+            "params": {"name": "agent_turn", "arguments": hijack_args},
+        })
+        hijack_resp = self._wait_reply(req_id)["result"]
+        self.assertTrue(hijack_resp.get("isError"))
+        self.assertIn("does not belong", hijack_resp["content"][0]["text"])
+        req_id += 1
+
+        report_args = {"kind": "状态", "title": "bad", "detail": "cross", "room_id": room_a}
+        report_args = run_pretool("conv-b-iso", "room_report", report_args, self.ws_a)
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+            "params": {"name": "room_report", "arguments": report_args},
+        })
+        self.assertTrue(self._wait_reply(req_id)["result"].get("isError"))
+        req_id += 1
+
+        # 3. Conv A itself CAN query & cancel its own turn cleanly (even after Conv B wrote session_context)
+        args_a = run_pretool("conv-a-iso", "agent_status", {}, self.ws_a)
+        write_session_context(self.data_dir, conversation_id="conv-b-iso", workspace_paths=[str(self.ws_a)])
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+            "params": {"name": "agent_status", "arguments": args_a},
+        })
+        st_a = self._wait_reply(req_id)["result"]["structuredContent"]
+        self.assertTrue(st_a["found"])
+        self.assertEqual(st_a["turn_id"], turn_a_id)
+        self.assertEqual(len(st_a["active_turns"]), 1)
+        req_id += 1
+
+        args_a = run_pretool("conv-a-iso", "agent_cancel", {}, self.ws_a)
+        write_session_context(self.data_dir, conversation_id="conv-b-iso", workspace_paths=[str(self.ws_a)])
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+            "params": {"name": "agent_cancel", "arguments": args_a},
+        })
+        c_a = self._wait_reply(req_id)["result"]["structuredContent"]
+        self.assertTrue(c_a["cancelled"])
+        self.assertEqual(c_a["turn"]["turn_id"], turn_a_id)
+        self.assertFalse(self.turns.is_room_running(room_a))
+
+    def test_resume_checks_thread_owner_before_launch(self) -> None:
+        tid = "11111111-2222-3333-4444-555555555555"
+        room_a, _ = self.rooms.resolve_or_create_room(
+            workspace=self.ws_a, conversation_id="A", agent="codex", thread_id=tid,
+        )
+        room_b, _ = self.rooms.resolve_or_create_room(workspace=self.ws_a, conversation_id="B", started=False)
+        args = {"message": "follow up", "workspace": str(self.ws_a), "thread_id": tid}
+        for i, extra in enumerate(({}, {"new_room": True}, {"room_id": room_b["room_id"], "agent": "codex"})):
+            request = dict(args, **extra)
+            record_pending_call(self.data_dir, tool_name="agent_turn", arguments=request, conversation_id="B")
+            self.server.handle_message({
+                "jsonrpc": "2.0", "id": i, "method": "tools/call",
+                "params": {"name": "agent_turn", "arguments": request},
+            })
+            result = self._wait_reply(i)["result"]
+            self.assertTrue(result["isError"])
+            self.assertIn("another conversation", result["content"][0]["text"])
+        self.assertEqual(self.rooms.count_rooms(), 2)
+        self.assertEqual(self.rooms.get_room(room_b["room_id"]), room_b)
+        self.assertEqual(self.turns.recent_turns(), [])
+
+        record_pending_call(self.data_dir, tool_name="agent_turn", arguments=args, conversation_id="A")
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {"name": "agent_turn", "arguments": args},
+        })
+        resumed = self._wait_reply(10)["result"]["structuredContent"]
+        self.assertEqual(resumed["status"], "completed")
+        self.assertEqual(resumed["room_id"], room_a["room_id"])
+
+    def test_ambiguous_hooks_and_stale_panel_context(self) -> None:
+        os.environ["MOCK_CODEX_MODE"] = "slow"
+        write_session_context(self.data_dir, conversation_id="A", workspace_paths=[str(self.ws_a)])
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "agent_turn", "arguments": {
+                "message": "long review", "workspace": str(self.ws_a), "wait_seconds": 0,
+            }},
+        })
+        rid = self._wait_reply(1)["result"]["structuredContent"]["room_id"]
+        write_session_context(self.data_dir, conversation_id="B", workspace_paths=[str(self.ws_a)])
+        for index, name in enumerate(("agent_status", "agent_cancel")):
+            for cid in ("A", "B"):
+                record_pending_call(self.data_dir, tool_name=name, arguments={}, conversation_id=cid)
+            for i in (2, 3):
+                request_id = 2 * index + i
+                self.server.handle_message({
+                    "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                    "params": {"name": name, "arguments": {}},
+                })
+                result = self._wait_reply(request_id)["result"]
+                self.assertTrue(result["isError"])
+                self.assertIn("Ambiguous conversation", result["content"][0]["text"])
+
+        for i, name in enumerate(("agent_room_cancel", "agent_room_clear", "agent_room_focus",
+                                  "agent_room_create", "agent_room_poll"), 10):
+            self.server.handle_message({
+                "jsonrpc": "2.0", "id": i, "method": "tools/call",
+                "params": {"name": name, "arguments": {"room_id": rid, "conversation_id": "A"}},
+            })
+            self.assertTrue(self._wait_reply(i)["result"]["isError"])
+        self.assertTrue(self.turns.is_room_running(rid))
+        self.assertEqual(self.rooms.count_rooms(), 1)
+        record_pending_call(self.data_dir, tool_name="agent_cancel", arguments={}, conversation_id="A")
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+            "params": {"name": "agent_cancel", "arguments": {}},
+        })
+        self.assertTrue(self._wait_reply(20)["result"]["structuredContent"]["cancelled"])
+
+    def _call_tool(self, index, name, arguments):
+        self.server.handle_message({
+            "jsonrpc": "2.0", "id": index, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })
+        return self._wait_reply(index)["result"]
+
+    def test_explicit_report_never_falls_back_to_a_different_room(self) -> None:
+        legacy, legacy_store = self.rooms.resolve_or_create_room(workspace=self.ws_a)
+        own, own_store = self.rooms.resolve_or_create_room(workspace=self.ws_a, conversation_id="A")
+        args = {"kind": "消息", "title": "review", "detail": "summary", "room_id": legacy["room_id"]}
+        for idx, conv in enumerate(("A", "B"), 1):
+            write_session_context(self.data_dir, conversation_id=conv, workspace_paths=[str(self.ws_a)])
+            result = self._call_tool(idx, "room_report", args)
+            self.assertTrue(result["isError"])
+            self.assertIn("does not belong", result["content"][0]["text"])
+        self.assertEqual(self.rooms.count_rooms(), 2)
+        self.assertEqual(legacy_store.snapshot()["total"], 0)
+        self.assertEqual(own_store.snapshot()["total"], 0)
+
+        write_session_context(self.data_dir, conversation_id="A", workspace_paths=[str(self.ws_a)])
+        self.rooms.resolve_or_create_room(conversation_id="A", new_room=True)
+        result = self._call_tool(3, "room_report", dict(args, room_id=own["room_id"]))
+        self.assertFalse(result.get("isError"))
+        self.assertEqual(own_store.snapshot()["total"], 1)
+
+    def test_stale_hook_cannot_cancel_another_conversation(self) -> None:
+        os.environ["MOCK_CODEX_MODE"] = "slow"
+        write_session_context(self.data_dir, conversation_id="A", workspace_paths=[str(self.ws_a)])
+        started = self._call_tool(1, "agent_turn", {
+            "workspace": str(self.ws_a), "message": "review", "wait_seconds": 0, "agent": "codex",
+        })["structuredContent"]
+        for name in ("agent_rooms", "agent_cancel"):
+            record_pending_call(self.data_dir, tool_name=name, arguments={}, conversation_id="A")
+        write_session_context(self.data_dir, conversation_id="B", workspace_paths=[str(self.ws_a)])
+        self.assertTrue(self._call_tool(2, "agent_cancel", {})["isError"])
+        self.assertTrue(self.turns.is_room_running(started["room_id"]))
+        listed = self._call_tool(3, "agent_rooms", {"scope": "all"})
+        self.assertEqual(listed["structuredContent"]["scope"], "all")
+        self.assertFalse(self._call_tool(4, "agent_cancel", {})["structuredContent"]["cancelled"])
+        self.assertTrue(self.turns.is_room_running(started["room_id"]))
+        record_pending_call(self.data_dir, tool_name="agent_cancel", arguments={}, conversation_id="A", call_id="unused")
+        self.assertTrue(self._call_tool(5, "agent_cancel", {})["isError"])
+        self.assertTrue(self.turns.is_room_running(started["room_id"]))
+        self.assertTrue(self._call_tool(6, "agent_cancel", {HOOK_CALL_ID: "unused"})["structuredContent"]["cancelled"])
+
+        # Untagged workspace check normalizes trailing separators/symlinks against by_workspace
+        unnorm_ws_a = str(self.ws_a) + os.sep
+        write_session_context(self.data_dir, conversation_id="A", workspace_paths=[str(self.ws_a)])
+        record_pending_call(self.data_dir, tool_name="agent_status", arguments={"workspace": unnorm_ws_a}, conversation_id="A")
+        write_session_context(self.data_dir, conversation_id="B", workspace_paths=[str(self.ws_b)])
+        matched_a = self.rooms.pop_pending_call_context("agent_status", {"workspace": unnorm_ws_a})
+        self.assertIsNotNone(matched_a)
+        assert matched_a is not None
+        self.assertEqual(matched_a["conversation_id"], "A")
+
+        record_pending_call(self.data_dir, tool_name="agent_status", arguments={"workspace": unnorm_ws_a}, conversation_id="A")
+        write_session_context(self.data_dir, conversation_id="B", workspace_paths=[str(self.ws_a)])
+        with self.assertRaisesRegex(ValueError, "Ambiguous conversation after a context change"):
+            self.rooms.pop_pending_call_context("agent_status", {"workspace": unnorm_ws_a})
+
+    def test_single_use_hook_ids_match_out_of_order_and_reject_replay(self) -> None:
+        env = dict(os.environ, PLUGIN_DATA=str(self.data_dir), AGENT_ROOM_HOOK_DISABLED="0")
+        refs = {}
+        for conv in ("A", "B"):
+            args = {"scope": "session", "workspace": None}
+            payload = {"conversationId": conv, "workspacePaths": [str(self.ws_a)],
+                       "toolCall": {"id": "host-id", "name": "agent-room_agent_rooms", "args": args}}
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "hook_pretool.py")],
+                input=json.dumps(payload), env=env, text=True, capture_output=True, check=True,
+            )
+            decision = json.loads(proc.stdout)
+            self.assertEqual(decision["decision"], "allow")
+            refs[conv] = decision["overwrite"]
+        self.assertNotEqual(refs["A"][HOOK_CALL_ID], refs["B"][HOOK_CALL_ID])
+        self.assertTrue(self._call_tool(1, "agent_rooms", dict(refs["A"], scope="all"))["isError"])
+        for i, conv in enumerate(("B", "A"), 2):
+            result = self._call_tool(i, "agent_rooms", refs[conv])
+            self.assertEqual(result["structuredContent"]["conversation_id"], conv)
+        self.assertTrue(self._call_tool(4, "agent_rooms", refs["A"])["isError"])
+        self.assertTrue(self._call_tool(5, "agent_rooms", {HOOK_CALL_ID: "unknown"})["isError"])
+
+    def test_null_arguments_match_omitted_fields_and_execute_with_defaults(self) -> None:
+        self.assertEqual(hash_tool_call(" agent_turn ", {"mode": None}), hash_tool_call("agent_turn", {}))
+        self.assertNotEqual(hash_tool_call("agent_turn", {"wait_seconds": 0}), hash_tool_call("agent_turn", {}))
+        request = {"message": "check", "workspace": str(self.ws_a), "agent": "codex"}
+        record_pending_call(self.data_dir, tool_name="agent_turn", arguments=request, conversation_id="A")
+        result = self._call_tool(1, "agent_turn", dict(request, mode=None, timeout_seconds=None, new_room=None))
+        self.assertEqual(result["structuredContent"]["mode"], "review")
+        self.assertEqual(result["structuredContent"]["status"], "completed")
+        record_pending_call(self.data_dir, tool_name="agent_status", arguments={"room_id": None}, conversation_id="A")
+        result = self._call_tool(2, "agent_status", {"wait_seconds": None})
+        self.assertTrue(result["structuredContent"]["found"])
+        record_pending_call(self.data_dir, tool_name="agent_status", arguments={"room_id": "rm-1"}, conversation_id="A")
+        with self.assertRaisesRegex(ValueError, "arguments differ"):
+            self.rooms.pop_pending_call_context(" agent_status ", {"room_id": "rm-2"})
+
+    def test_hook_matching_normalizes_defaults_and_requires_matching_arguments(self) -> None:
+        for conv in ("A", "B"):
+            record_pending_call(
+                self.data_dir, tool_name="agent_status", arguments={"room_id": "rm-" + conv},
+                conversation_id=conv,
+            )
+        with self.assertRaisesRegex(ValueError, "arguments differ"):
+            self.rooms.pop_pending_call_context("agent_status", {"room_id": "rm-other"})
+        for conv in ("B", "A"):
+            ctx = self.rooms.pop_pending_call_context("agent_status", {"room_id": "rm-" + conv, "wait_seconds": 0})
+            self.assertEqual(ctx["conversation_id"], conv)
+
+        for args in ({"message": "review"}, {"message": "review", "mode": "review"}):
+            record_pending_call(self.data_dir, tool_name="agent_turn", arguments=args, conversation_id="A")
+        for _ in range(2):
+            ctx = self.rooms.pop_pending_call_context("agent_turn", {"message": "review", "new_room": False})
+            self.assertEqual(ctx["conversation_id"], "A")
+
+    @unittest.skipIf(os.name == "nt", "POSIX shebang execution")
+    def test_spawn_failure_leaves_registry_and_event_store_untouched(self) -> None:
+        empty, store = self.rooms.resolve_or_create_room(workspace=self.ws_a, conversation_id="A", started=False)
+        write_session_context(self.data_dir, conversation_id="A", workspace_paths=[str(self.ws_a)])
+        self.mock_codex.write_text("#!/missing/agent-room-interpreter\n", encoding="utf-8")
+        for i, extra in enumerate(({"room_id": empty["room_id"]}, {"new_room": True})):
+            self.server.handle_message({
+                "jsonrpc": "2.0", "id": i, "method": "tools/call",
+                "params": {"name": "agent_turn", "arguments": {
+                    "message": "should not start", "agent": "codex", "workspace": str(self.ws_a),
+                    "wait_seconds": 0, **extra,
+                }},
+            })
+            self.assertTrue(self._wait_reply(i)["result"]["isError"])
+        self.assertEqual(self.rooms.list_rooms(conversation_id="A"), [empty])
+        self.assertIsNone(lookup_active_room_for_conversation(self.data_dir, "A"))
+        self.assertEqual(store.snapshot()["total"], 0)
+        self.assertEqual(self.turns.active_summaries(), [])
+        self.assertEqual(self.turns.recent_turns(), [])
+        self.assertEqual(list(self.rooms.rooms_dir.glob("*.jsonl")), [])
+
+    def test_sidecar_pagination_after_early_event_update_does_not_skip_history(self) -> None:
+        meta, store = self.rooms.resolve_or_create_room(
+            workspace=self.ws_a,
+            conversation_id="conv-page",
+            started=True,
+        )
+        room_id = meta["room_id"]
+        payload_body = "x" * 240
+        for i in range(80):
+            store.add(
+                "轮次 1",
+                "Codex",
+                "工具",
+                f"完成 · command_execution · cmd-{i}",
+                f"output-{i}: {payload_body}",
+                status="completed",
+                item_key=f"tool-{i}",
+                meta={"tool_kind": "command_execution", "command": f"echo {i}"},
+            )
+
+        # Update an earlier record (index 48 & index 10) so its rev jumps past later inserted records!
+        store.add(
+            "轮次 1",
+            "Codex",
+            "工具",
+            "完成 · command_execution · cmd-48-updated",
+            f"updated-48: {payload_body}",
+            status="completed",
+            item_key="tool-48",
+            meta={"tool_kind": "command_execution", "command": "echo 48"},
+        )
+        store.add(
+            "轮次 1",
+            "Codex",
+            "工具",
+            "完成 · command_execution · cmd-10-updated",
+            f"updated-10: {payload_body}",
+            status="completed",
+            item_key="tool-10",
+            meta={"tool_kind": "command_execution", "command": "echo 10"},
+        )
+
+        # Python backend pagination collects all 80 unique records across multiple pages
+        py_seen = {}
+        cursor = 0
+        epoch = None
+        py_pages = 0
+        while True:
+            snap = store.snapshot(after_rev=cursor, epoch=epoch, max_bytes=8192)
+            for ev in snap["events"]:
+                py_seen[ev["item_key"]] = ev
+            cursor = snap["rev"]
+            epoch = snap["epoch"]
+            py_pages += 1
+            if not snap["has_more"]:
+                break
+            self.assertLess(py_pages, 30)
+        self.assertGreater(py_pages, 1)
+        self.assertEqual(len(py_seen), 80)
+
+        # Sidecar JS store pagination MUST also collect all 80 unique records with zero skipped history!
+        node_bin = shutil.which("node")
+        if node_bin:
+            store_mjs = (ROOT / "sidecars" / "agent_panel" / "store.mjs").as_uri()
+            node_check = f"""
+import assert from 'node:assert';
+import {{ SidecarRoomStore }} from {json.dumps(store_mjs)};
+const st = new SidecarRoomStore({json.dumps(str(self.data_dir))});
+const seen = new Map();
+let afterRev = 0;
+let epoch = null;
+let pages = 0;
+let lastSnap = null;
+while (true) {{
+  const snap = st.getSnapshot({{
+    conversationId: 'conv-page',
+    roomId: {json.dumps(room_id)},
+    afterRev,
+    epoch,
+    maxBytes: 8192,
+  }});
+  for (const ev of snap.events) {{
+    seen.set(ev.item_key, ev);
+  }}
+  afterRev = snap.rev;
+  epoch = snap.epoch;
+  lastSnap = snap;
+  pages += 1;
+  if (!snap.has_more) break;
+  assert.ok(pages < 30, 'Too many pagination iterations');
+}}
+assert.ok(pages > 1, 'Expected multi-page fetch');
+assert.strictEqual(seen.size, 80, 'Expected all 80 records, got ' + seen.size);
+assert.strictEqual(lastSnap.rev, lastSnap.latest_rev);
+assert.strictEqual(seen.get('tool-48').title, '完成 · command_execution · cmd-48-updated');
+assert.strictEqual(seen.get('tool-10').title, '完成 · command_execution · cmd-10-updated');
+console.log('SIDECAR_PAGINATION_80_OK');
+"""
+            p_node = subprocess.run([node_bin, "--input-type=module", "-e", node_check], text=True, capture_output=True, check=True)
+            self.assertIn("SIDECAR_PAGINATION_80_OK", p_node.stdout)
+
+    def test_failed_agent_launch_does_not_create_or_activate_room(self) -> None:
+        panel_api = str(ROOT / "scripts" / "panel_api.py")
+        hook_script = str(ROOT / "scripts" / "hook_report.py")
+        env = dict(os.environ)
+        env["PLUGIN_DATA"] = str(self.data_dir)
+        old_pi = os.environ.get("AGENT_ROOM_PI_PATH")
+        os.environ["AGENT_ROOM_PI_PATH"] = str(self.tmpdir / "definitely_missing_pi")
+        try:
+            write_session_context(self.data_dir, conversation_id="conv-fail-pi", workspace_paths=[str(self.ws_a)])
+
+            # 1. No existing room: calling uninstalled `pi` fails and MUST NOT create any room
+            self.server.handle_message({
+                "jsonrpc": "2.0", "id": 201, "method": "tools/call",
+                "params": {"name": "agent_turn", "arguments": {"agent": "pi", "message": "hello pi", "workspace": str(self.ws_a)}},
+            })
+            resp1 = self._wait_reply(201)["result"]
+            self.assertTrue(resp1.get("isError"))
+            self.assertEqual(self.rooms.list_rooms(conversation_id="conv-fail-pi", scope="session"), [])
+            self.assertIsNone(lookup_active_room_for_conversation(self.data_dir, "conv-fail-pi"))
+
+            # 2. Existing unstarted room (created via Sidecar `+`): failed `pi` launch MUST keep started=False
+            p_create = subprocess.run(
+                [sys.executable, panel_api, "create", "--data-dir", str(self.data_dir), "--conversation-id", "conv-fail-pi", "--workspace", str(self.ws_a)],
+                text=True, capture_output=True, check=True,
+            )
+            empty_rid = json.loads(p_create.stdout)["room_id"]
+            self.assertFalse(self.rooms.get_room(empty_rid)["started"])
+
+            self.server.handle_message({
+                "jsonrpc": "2.0", "id": 202, "method": "tools/call",
+                "params": {"name": "agent_turn", "arguments": {"agent": "pi", "room_id": empty_rid, "message": "hello pi", "workspace": str(self.ws_a)}},
+            })
+            resp2 = self._wait_reply(202)["result"]
+            self.assertTrue(resp2.get("isError"))
+            room_after = self.rooms.get_room(empty_rid)
+            self.assertIsNotNone(room_after)
+            assert room_after is not None
+            self.assertFalse(room_after["started"])
+            self.assertIsNone(room_after.get("default_agent"))
+            self.assertIsNone(lookup_active_room_for_conversation(self.data_dir, "conv-fail-pi"))
+
+            # Ordinary PostToolUse hook MUST NOT record into the unstarted room!
+            subprocess.run(
+                [sys.executable, hook_script],
+                input=json.dumps({
+                    "conversationId": "conv-fail-pi",
+                    "cwd": str(self.ws_a),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "echo still-ignored"}},
+                }),
+                text=True, capture_output=True, env=env, check=True,
+            )
+            self.assertEqual(self.rooms.get_store(empty_rid).snapshot(after_rev=0)["total"], 0)
+
+            # 3. Tier 3 work-lock failure with new_room=True MUST NOT leave behind a zombie second room
+            os.environ["MOCK_CODEX_MODE"] = "slow"
+            self.server.handle_message({
+                "jsonrpc": "2.0", "id": 203, "method": "tools/call",
+                "params": {"name": "agent_turn", "arguments": {"agent": "codex", "mode": "work", "message": "edit 1", "workspace": str(self.ws_a), "wait_seconds": 0}},
+            })
+            w1 = self._wait_reply(203)["result"]["structuredContent"]
+            self.assertEqual(w1["room_id"], empty_rid)
+            self.assertTrue(self.rooms.get_room(empty_rid)["started"])
+            time.sleep(0.25)
+
+            self.server.handle_message({
+                "jsonrpc": "2.0", "id": 204, "method": "tools/call",
+                "params": {"name": "agent_turn", "arguments": {"agent": "codex", "mode": "work", "new_room": True, "room_title": "不应创建", "message": "edit 2", "workspace": str(self.ws_a)}},
+            })
+            resp4 = self._wait_reply(204)["result"]
+            self.assertTrue(resp4.get("isError"))
+            self.assertIn("Parallel `work` edits", resp4["content"][0]["text"])
+            self.assertEqual(
+                [r["room_id"] for r in self.rooms.list_rooms(conversation_id="conv-fail-pi", scope="session")],
+                [empty_rid],
+            )
+            self.turns.cancel(room_id=empty_rid)
+        finally:
+            if old_pi is None:
+                os.environ.pop("AGENT_ROOM_PI_PATH", None)
+            else:
+                os.environ["AGENT_ROOM_PI_PATH"] = old_pi
+
 
 class McpServerAndHttpTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -1040,6 +1636,40 @@ class McpServerAndHttpTests(unittest.TestCase):
         self.assertIsNotNone(created["room_id"])
         self.assertNotEqual(created["room_id"], meta["room_id"])
         self.assertEqual(len(created["rooms"]), 2)
+
+    def test_http_panel_keeps_its_opening_conversation(self) -> None:
+        rooms = self.server.rooms
+        urls = {}
+        room_ids = {}
+        for i, conv in enumerate(("A", "B"), 1):
+            meta, store = rooms.resolve_or_create_room(workspace=self.workspace, conversation_id=conv)
+            room_ids[conv] = meta["room_id"]
+            store.add("turn", "Codex", "消息", "reply", conv)
+            args = {"open_http": True}
+            record_pending_call(rooms.data_dir, tool_name="agent_panel", arguments=args, conversation_id=conv)
+            self.server.handle_message({
+                "jsonrpc": "2.0", "id": i, "method": "tools/call",
+                "params": {"name": "agent_panel", "arguments": args},
+            })
+            urls[conv] = urlparse(self._messages()[-1]["result"]["structuredContent"]["http_url"])
+
+        write_session_context(rooms.data_dir, conversation_id="B", workspace_paths=[str(self.workspace)])
+        self.assertNotEqual(urls["A"].fragment, urls["B"].fragment)
+        opener = build_opener(ProxyHandler({}))
+        base = f"http://{urls['A'].netloc}"
+        headers = {"Authorization": "Bearer " + urls["A"].fragment}
+        with opener.open(Request(base + "/events?scope=all", headers=headers)) as resp:
+            snap = json.load(resp)
+        self.assertEqual([r["room_id"] for r in snap["rooms"]], [room_ids["A"]])
+        self.assertEqual(snap["events"][0]["detail"], "A")
+        with opener.open(Request(f"{base}/clear?room={room_ids['B']}", method="POST", headers=headers)) as resp:
+            self.assertFalse(json.load(resp)["cleared"])
+        self.assertEqual(rooms.get_store(room_ids["B"]).snapshot()["total"], 1)
+        with opener.open(Request(base + "/rooms?scope=all", method="POST", headers=headers)) as resp:
+            created = json.load(resp)
+        self.assertEqual(created["conversation_id"], "A")
+        self.assertEqual(len(created["rooms"]), 2)
+        self.assertEqual(len(rooms.list_rooms(conversation_id="B")), 1)
 
     def test_stdio_subprocess_roots_wait_status_and_clean_exit(self) -> None:
         env = dict(os.environ)
@@ -1755,6 +2385,7 @@ class MultiProviderAdapterTests(unittest.TestCase):
             "MOCK_PI_ARGS_FILE",
             "CLAUDECODE",
             "AGENT_ROOM_DEFAULT_AGENT",
+            "AGENT_ROOM_OPENCODE_AUTO",
         ):
             os.environ.pop(k, None)
         self._tmp.cleanup()
@@ -1940,6 +2571,31 @@ class MultiProviderAdapterTests(unittest.TestCase):
             self.assertIn("2.1.341", by_id["claude"]["version"])
             self.assertIn("opencode v2.0.30", by_id["opencode"]["version"])
             self.assertIn("pi 0.42.0", by_id["pi"]["version"])
+
+            # Verify structured per-CLI permission model metadata
+            self.assertEqual(by_id["codex"]["permissions"]["readonly_mechanism"], "filesystem_sandbox")
+            self.assertEqual(by_id["codex"]["permissions"]["work_permission_scope"], "workspace_filesystem_sandbox")
+            self.assertEqual(by_id["claude"]["permissions"]["readonly_mechanism"], "permission_mode_and_tool_denylist")
+            self.assertEqual(by_id["claude"]["permissions"]["work_permission_scope"], "auto_accept_edits")
+            self.assertEqual(by_id["opencode"]["permissions"]["readonly_mechanism"], "agent_policy")
+            self.assertEqual(by_id["opencode"]["permissions"]["work_permission_scope"], "auto_approve_not_denied")
+            self.assertEqual(by_id["pi"]["permissions"]["readonly_mechanism"], "tool_allowlist")
+            self.assertEqual(by_id["pi"]["permissions"]["work_permission_scope"], "cli_default_full_tools")
+
+            # Verify OpenCode --auto opt-out via AGENT_ROOM_OPENCODE_AUTO=false
+            oc_adapter = turns.registry.get("opencode")
+            self.assertIn("--auto", oc_adapter.build_command(self.agent_paths["opencode"], mode="work"))
+            os.environ["AGENT_ROOM_OPENCODE_AUTO"] = "false"
+            self.assertNotIn("--auto", oc_adapter.build_command(self.agent_paths["opencode"], mode="work"))
+            srv.handle_message({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "agent_providers", "arguments": {"include_version": False}},
+            })
+            result = json.loads(out_buf.getvalue().splitlines()[-1])["result"]
+            disabled = next(p for p in result["structuredContent"]["providers"] if p["id"] == "opencode")
+            self.assertEqual(disabled["permissions"]["work_permission_scope"], "cli_controlled")
+            self.assertIn("已关闭", disabled["permissions"]["work_summary"])
+            self.assertIn(disabled["permissions"]["work_summary"], result["content"][0]["text"])
         finally:
             srv.shutdown()
 
@@ -1993,6 +2649,25 @@ class MultiBotGroupChatTests(unittest.TestCase):
                     return msg
             time.sleep(0.05)
         self.fail(f"Timed out waiting for reply id={req_id}")
+
+    def test_concurrent_first_turns_share_default_room_and_agent_slot(self) -> None:
+        os.environ["MOCK_CODEX_MODE"] = "slow"
+        os.environ["MOCK_CLAUDE_MODE"] = "slow"
+        write_session_context(self.data_dir, conversation_id="first", workspace_paths=[str(self.workspace)])
+        for i, agent in enumerate(("codex", "claude", "codex"), 1):
+            self.server.handle_message({
+                "jsonrpc": "2.0", "id": i, "method": "tools/call",
+                "params": {"name": "agent_turn", "arguments": {
+                    "agent": agent, "message": f"review {i}", "wait_seconds": 0,
+                }},
+            })
+        results = [self._wait_reply(i)["result"] for i in (1, 2, 3)]
+        started = [r["structuredContent"] for r in results if not r["isError"]]
+        self.assertEqual(len(started), 2, results)
+        self.assertEqual({r["agent"] for r in started}, {"codex", "claude"})
+        self.assertEqual(len({r["room_id"] for r in started}), 1)
+        self.assertIn("already has a running", next(r for r in results if r["isError"])["content"][0]["text"])
+        self.assertEqual(self.rooms.count_rooms(), 1)
 
     def test_same_room_parallel_review_threads_map_live_state_and_cross_agent_work_lock(self) -> None:
         os.environ["MOCK_CODEX_MODE"] = "slow"

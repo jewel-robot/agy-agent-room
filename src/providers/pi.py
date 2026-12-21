@@ -286,6 +286,10 @@ class PiAdapter(AgentAdapter):
         icon_id="pi",
         supports_resume=True,
         supports_readonly=True,
+        readonly_mechanism="tool_allowlist",
+        readonly_summary="只读工具白名单 (--tools read,grep,find,ls，无写/执行工具，非 OS 路径沙箱)",
+        work_permission_scope="cli_default_full_tools",
+        work_summary="Pi 默认完整工具集（含编辑与命令执行，无插件层额外工作区 OS 沙箱）",
     )
     requires_thread_id_for_success = False
 

@@ -4,24 +4,36 @@
 
 ## 支持的本地 Coding Agent CLI
 
-| Agent | 参数值 (`agent`) | 路径覆盖环境变量 | 只读模式 (`mode="review"`) | 写模式 (`mode="work"`) | 终端续接命令 |
+| Agent | 参数值 (`agent`) | 路径覆盖环境变量 | 只读模式 (`mode="review"`) 与约束层级 | 写模式 (`mode="work"`) 与授权范围 | 终端续接命令 |
 | --- | --- | --- | --- | --- | --- |
-| **Codex** | `codex` | `AGENT_ROOM_CODEX_PATH` | `-s read-only` | `-s workspace-write` | `codex resume <thread_id>` |
-| **Claude Code** | `claude` | `AGENT_ROOM_CLAUDE_PATH` | `--permission-mode plan --disallowedTools Edit,Write,NotebookEdit` | `--permission-mode acceptEdits` | `claude --resume <thread_id>` |
-| **OpenCode** | `opencode` | `AGENT_ROOM_OPENCODE_PATH` | `--agent plan` | `--auto` | `opencode -s <thread_id>` |
-| **Pi** | `pi` | `AGENT_ROOM_PI_PATH` | `--tools read,grep,find,ls` | 默认完整工具集 | `pi --session <thread_id>` |
+| **Codex** | `codex` | `AGENT_ROOM_CODEX_PATH` | `-a never -s read-only`（**文件系统沙箱**：OS 级只读沙箱） | `-a never -s workspace-write`（**工作区级文件系统沙箱**，无交互审批） | `codex resume <thread_id>` |
+| **Claude Code** | `claude` | `AGENT_ROOM_CLAUDE_PATH` | `--permission-mode plan --disallowedTools Edit,Write,NotebookEdit`（**权限模式 + 工具黑名单**，非 OS 沙箱） | `--permission-mode acceptEdits`（**自动批准文件编辑**，其余命令遵循本机 Claude 权限策略，无插件层工作区 OS 沙箱） | `claude --resume <thread_id>` |
+| **OpenCode** | `opencode` | `AGENT_ROOM_OPENCODE_PATH` | `--agent plan`（**Agent 策略约束**，非 OS 沙箱，受本机 `opencode.json` 影响） | 默认 `--auto`（**宽泛自动批准**：自动批准所有未被显式拒绝的权限，范围大于仅修改工作区文件；可设 `AGENT_ROOM_OPENCODE_AUTO=false` 关闭） | `opencode -s <thread_id>` |
+| **Pi** | `pi` | `AGENT_ROOM_PI_PATH` | `--tools read,grep,find,ls`（**工具白名单限制**：仅暴露只读工具，非 OS 路径沙箱） | 默认完整工具集（含编辑与 shell 执行，无插件层额外工作区 OS 沙箱） | `pi --session <thread_id>` |
 
-> 可随时调用 `agent_providers` 工具实时探测本机已安装的 CLI、路径与版本。
+> 可随时调用 `agent_providers` 工具实时探测本机已安装的 CLI、路径、版本以及各 CLI 的权限模型元数据（`permissions`）。
+
+### 权限模型与安全边界说明
+
+- **默认写开关**：插件包 [mcp_config.json](mcp_config.json) 默认设置 `AGENT_ROOM_ALLOW_EDITS="true"`（便于直接开展“审查 → 实施”闭环），同时由规则护栏默认走 `mode="review"`、仅在用户明确要求改动代码时进入 `mode="work"`。若希望在服务端强制禁止一切写模式，请在 [mcp_config.json](mcp_config.json) 中将 `AGENT_ROOM_ALLOW_EDITS` 设为 `"false"`（命令行独立启动 `server.py` 默认即为只读）。
+- **区分三层约束机制**（不同 CLI 保证强度不同）：
+  1. **文件系统沙箱**（Codex）：由 Codex CLI 在 OS 层限制读写路径（`read-only` / `workspace-write`）。
+  2. **工具限制**（Pi / Claude Code）：通过只读工具白名单（Pi `--tools read,grep,find,ls`）或写工具黑名单（Claude `--disallowedTools Edit,Write,NotebookEdit`）约束可调用工具，但不等同于 OS 路径沙箱。
+  3. **Agent 行为与权限策略**（OpenCode / Claude Code）：依赖 CLI 自身 Agent 角色或权限模式（如 OpenCode `--agent plan`、Claude `--permission-mode plan/acceptEdits`），会受用户本机 CLI 配置文件影响。
+- **OpenCode `--auto` 特别提示**：在 `mode="work"` 下，OpenCode 默认附带 `--auto`（`Auto-approve permissions that are not explicitly denied`），即**自动批准所有未被 `opencode.json` 显式拒绝的权限**（包括命令执行与潜在的外部操作），授权范围明显大于“仅工作区写文件”。如需收紧，可在 `opencode.json` 配置显式拒绝策略，或在 [mcp_config.json](mcp_config.json) 中设置 `AGENT_ROOM_OPENCODE_AUTO="false"`。
 
 ## 核心特性
 
 - **统一 Provider 注册表与流式归一化（`src/providers/`）**：
   - 所有 CLI 的流式 JSONL 事件实时归一化为统一事件流，工具调用自动归入 `Ran commands` / `Files & edits` / `Tool calls`；
   - 所有 prompt 统一通过 `stdin` 传入（避免长文本触发 `ARG_MAX` 或命令行泄漏），子进程自动注入二进制目录到 `PATH` 并支持整棵进程树清理。
-- **严格按当前对话隔离，绝不串台**：
-  - Sidecar 面板直接读取 Antigravity 注入的权威 `window.sidecar.conversationId`，仅展示并操作**当前对话**自己的 Agent Room（无全局侧边栏，无跨会话混排）；
-  - MCP 工具调用通过 `PreToolUse` 钩子精确关联每次调用的 `conversationId`，多窗口/多对话并发运行时互不干扰；
-  - 未在某个房间实际发起过 Agent 协作前，`PostToolUse` 不会记录 Antigravity 工具调用。
+- **对话隔离与会话续接**
+  - Sidecar 使用宿主提供的 `window.sidecar.conversationId`。浏览器备用面板的访问令牌绑定到打开面板时的对话。
+  - 宿主提供 `toolCall.id` 时，`PreToolUse` 通过 `overwrite` 写入一次性标识 `_agent_room_call_id`。服务端校验标识、工具名和参数，匹配成功后立即消费该记录。标识有效期为 30 秒，过期后需重新发起调用。宿主沿用原有审批流程。
+  - 旧版调用按工具名和参数匹配。可选参数的顶层 `null` 与省略该项等效。多个对话的记录发生冲突时，服务端返回错误。查询或取消时可指定 `room_id` 或 `turn_id` 重试。
+  - `room_report` 显式指定房间时只写入当前对话内的目标房间。省略 `room_id` 时使用当前对话的活动房间。
+  - 续接已绑定的 CLI 会话时，服务端核对所属对话、房间和工作区。用户可通过 `thread_id` 导入尚未绑定的终端会话。
+  - 同一对话在同一工作区并发发起首次审查时共用默认房间。CLI 进程成功启动后，服务端激活房间并开始记录 `PostToolUse` 事件。
 - **单房间多 Bot 群聊 + 四级并发锁**：
   - 同一房间 `rooms.json` 按 `threads[agent]` 保存各 Agent 独立会话，向后兼容旧 `thread_id`；
   - **Tier 1**：同一 `(room_id, agent)` 严格互斥（同一房间内 `codex` 与 `claude` 可并行 `review`）；
@@ -86,7 +98,8 @@ New-Item -ItemType Junction -Path "$env:USERPROFILE\.gemini\config\plugins\agent
   - `AGENT_ROOM_DEFAULT_AGENT`：指定默认 Agent（`codex` / `claude` / `opencode` / `pi`；未设置时自动按优先顺序选择第一个可用 CLI）。
   - `AGENT_ROOM_CODEX_PATH` / `AGENT_ROOM_CLAUDE_PATH` / `AGENT_ROOM_OPENCODE_PATH` / `AGENT_ROOM_PI_PATH`：覆盖对应 CLI 二进制路径。
   - `AGENT_ROOM_OPENCODE_STANDALONE`：设为 `"false"` 时让 OpenCode 复用后台 daemon 而非 `--standalone` 独立服务（默认 `"true"`）。
-  - `AGENT_ROOM_ALLOW_EDITS`：设为 `"false"` 可强制全局只读（命令行独立启动默认只读，需传 `--allow-edits`）。
+  - `AGENT_ROOM_OPENCODE_AUTO`：设为 `"false"` 时在 OpenCode `mode="work"` 下不再附带 `--auto`（默认 `"true"`；注意 `--auto` 会自动批准所有未被显式拒绝的权限）。
+  - `AGENT_ROOM_ALLOW_EDITS`：插件默认配置为 `"true"`，设为 `"false"` 可在服务端强制全局只读（命令行独立启动默认只读，需传 `--allow-edits`）。
   - `AGENT_ROOM_ALLOWED_ROOTS`：以路径分隔符（Unix `:` / Windows `;`）限定允许访问的根目录白名单。
   - `AGENT_ROOM_MAX_CONCURRENT`：最大并行 Agent 轮次数（默认 `3`，上限 `8`）。
   - `AGENT_ROOM_TIMEOUT`：单轮默认超时秒数（默认 `600`，上限 `3600`）。

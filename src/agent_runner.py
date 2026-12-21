@@ -5,6 +5,7 @@ from collections import deque
 from dataclasses import dataclass, field
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
 import queue
@@ -14,11 +15,11 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import IO, Any, BinaryIO, Callable, Dict, List, Optional, Tuple
 import uuid
 
 from .events import EventStore, _ensure_private_dir, open_private_file
-from .providers import AgentAdapter, AgentRegistry, CodexAdapter, UnifiedEvent, build_child_env
+from .providers import AgentAdapter, AgentRegistry, CodexAdapter, StreamParser, UnifiedEvent, build_child_env
 
 
 DEFAULT_TIMEOUT_SECONDS = 600
@@ -214,6 +215,13 @@ def terminate_process(process: subprocess.Popen, grace_seconds: float = 1.5) -> 
         time.sleep(0.05)
 
 
+def _close_turn_stream(stream: IO[Any], turn_id: str) -> None:
+    try:
+        stream.close()
+    except OSError as exc:
+        logging.getLogger(__name__).warning("Failed to close stream for %s: %s", turn_id, exc)
+
+
 def _invoke_thread_callback(
     cb: Optional[Callable[..., None]],
     room_id: str,
@@ -268,6 +276,7 @@ class TurnRecord:
     terminated: bool = False
     process: Optional[subprocess.Popen] = field(default=None, repr=False)
     request_id: Any = None
+    conversation_id: str = ""
 
     def __post_init__(self) -> None:
         if not self.last_activity:
@@ -523,6 +532,7 @@ class TurnManager:
         room_id: str = "default",
         room_title: str = "Agent Room",
         room_default_agent: Optional[str] = None,
+        conversation_id: str = "",
         event_store: Optional[EventStore] = None,
         resolved_workspace: Optional[Path] = None,
         request_id: Any = None,
@@ -530,6 +540,7 @@ class TurnManager:
         roots_provider: Optional[Callable[[], List[Path]]] = None,
         is_cancelled_cb: Optional[Callable[[], bool]] = None,
         on_thread_started: Optional[Callable[..., None]] = None,
+        on_process_started: Optional[Callable[[str], None]] = None,
     ) -> TurnRecord:
         """Validate arguments, enforce 4-tier concurrency locks, and launch the selected CLI agent."""
         if not isinstance(params, dict):
@@ -641,6 +652,7 @@ class TurnManager:
                 thread_id=thread_id,
                 model=model,
                 request_id=request_id,
+                conversation_id=(conversation_id or "").strip(),
             )
             self._active_turns[slot_key] = record
             self._history.append(record)
@@ -652,16 +664,64 @@ class TurnManager:
                 else:
                     break
 
-        self._clear_stale_cancel_signals(record.room_id, record.agent)
-        self._persist_live_state()
-
-        worker = threading.Thread(
-            target=self._run_turn,
-            args=(record, adapter, store, binary_path, workspace, message, progress_cb, is_cancelled_cb, on_thread_started),
-            daemon=True,
-            name=f"agent-turn-{record.room_id}-{record.agent}-{record.turn_id}",
-        )
-        worker.start()
+        # Launch on the request thread so admission and room activation finish
+        # before a second caller selects a room, even with wait_seconds=0.
+        diag_file = None
+        process = None
+        try:
+            cmd = adapter.build_command(
+                binary_path, mode=mode, model=model, thread_id=thread_id, workspace=workspace,
+            )
+            payload = adapter.build_stdin_payload(message, mode=mode, thread_id=thread_id)
+            child_env = adapter.build_env(binary_path, mode=mode)
+            parser = adapter.create_parser(workspace)
+            diag_file = tempfile.TemporaryFile()
+            with tempfile.TemporaryFile() as prompt_file:
+                prompt_file.write(payload.encode("utf-8"))
+                prompt_file.seek(0)
+                if record.cancel_requested or (is_cancelled_cb and is_cancelled_cb()):
+                    raise TurnCancelledError("Request cancelled before process launch.")
+                process = subprocess.Popen(
+                    cmd, stdin=prompt_file, stdout=subprocess.PIPE, stderr=diag_file,
+                    cwd=ws_str, env=child_env, text=True, encoding="utf-8", errors="replace",
+                    start_new_session=os.name != "nt",
+                )
+            with self._lock:
+                record.process = process
+                if record.cancel_requested or (is_cancelled_cb and is_cancelled_cb()):
+                    raise TurnCancelledError("Request cancelled during process launch.")
+            if on_process_started:
+                on_process_started(agent_id)
+            self._clear_stale_cancel_signals(record.room_id, record.agent)
+            self._persist_live_state()
+            worker = threading.Thread(
+                target=self._run_turn,
+                args=(record, adapter, parser, store, process, diag_file, workspace, message, progress_cb, on_thread_started),
+                daemon=True,
+                name=f"agent-turn-{record.room_id}-{record.agent}-{record.turn_id}",
+            )
+            worker.start()
+        except Exception as exc:
+            try:
+                if process is not None:
+                    # Room admission still holds rooms.lock, shared with the host hooks.
+                    terminate_process(process, grace_seconds=0.3)
+            finally:
+                if process is not None:
+                    _close_turn_stream(process.stdout, turn_id)
+                if diag_file is not None:
+                    _close_turn_stream(diag_file, turn_id)
+                with self._lock:
+                    record.status = "cancelled" if record.cancel_requested else "failed"
+                    record.error = str(exc)
+                    record.finished_at = time.monotonic()
+                    record.process = None
+                    self._active_turns.pop(slot_key, None)
+                    self._by_id.pop(turn_id, None)
+                    if record in self._history:
+                        self._history.remove(record)
+                record.done_event.set()
+            raise
         return record
 
     def _normalize_optional_agent(self, raw_agent: Optional[str]) -> Optional[str]:
@@ -669,70 +729,107 @@ class TurnManager:
             return None
         return self.registry.normalize_id(str(raw_agent))
 
+    @staticmethod
+    def _matches_conversation(record: TurnRecord, conversation_id: Optional[str]) -> bool:
+        if conversation_id is None:
+            return True
+        return record.conversation_id == conversation_id.strip()
+
     def get_turn(
         self,
         turn_id: Optional[str] = None,
         room_id: Optional[str] = None,
         agent: Optional[str] = None,
+        *,
+        conversation_id: Optional[str] = None,
     ) -> Optional[TurnRecord]:
         agent_id = self._normalize_optional_agent(agent) if agent is not None else None
         with self._lock:
             if turn_id:
                 rec = self._by_id.get(turn_id)
-                if rec is not None and agent_id and rec.agent != agent_id:
+                if rec is None or not self._matches_conversation(rec, conversation_id):
+                    return None
+                if room_id and rec.room_id != room_id:
+                    return None
+                if agent_id and rec.agent != agent_id:
                     return None
                 return rec
             if room_id and agent_id:
                 active = self._active_turns.get((room_id, agent_id))
-                if active is not None:
+                if active is not None and self._matches_conversation(active, conversation_id):
                     return active
                 for rec in reversed(self._history):
-                    if rec.room_id == room_id and rec.agent == agent_id:
+                    if (
+                        rec.room_id == room_id
+                        and rec.agent == agent_id
+                        and self._matches_conversation(rec, conversation_id)
+                    ):
                         return rec
                 return None
             if room_id:
                 running_in_room = [
-                    r for r in self._active_turns.values() if r.room_id == room_id and r.status == "running"
+                    r
+                    for r in self._active_turns.values()
+                    if r.room_id == room_id
+                    and r.status == "running"
+                    and self._matches_conversation(r, conversation_id)
                 ]
                 if running_in_room:
                     return running_in_room[-1]
                 for rec in reversed(self._history):
-                    if rec.room_id == room_id:
+                    if rec.room_id == room_id and self._matches_conversation(rec, conversation_id):
                         return rec
                 return None
             if agent_id:
                 running_agent = [
-                    r for r in self._active_turns.values() if r.agent == agent_id and r.status == "running"
+                    r
+                    for r in self._active_turns.values()
+                    if r.agent == agent_id
+                    and r.status == "running"
+                    and self._matches_conversation(r, conversation_id)
                 ]
                 if running_agent:
                     return running_agent[-1]
                 for rec in reversed(self._history):
-                    if rec.agent == agent_id:
+                    if rec.agent == agent_id and self._matches_conversation(rec, conversation_id):
                         return rec
                 return None
-            running = [r for r in self._active_turns.values() if r.status == "running"]
+            running = [
+                r
+                for r in self._active_turns.values()
+                if r.status == "running" and self._matches_conversation(r, conversation_id)
+            ]
             if running:
                 return running[-1]
-            return self._history[-1] if self._history else None
+            for rec in reversed(self._history):
+                if self._matches_conversation(rec, conversation_id):
+                    return rec
+            return None
 
     def active_summary(
         self,
         room_id: Optional[str] = None,
         agent: Optional[str] = None,
+        *,
+        conversation_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        items = self.active_summaries(room_id=room_id, agent=agent)
+        items = self.active_summaries(room_id=room_id, agent=agent, conversation_id=conversation_id)
         return items[-1] if items else None
 
     def active_summaries(
         self,
         room_id: Optional[str] = None,
         agent: Optional[str] = None,
+        *,
+        conversation_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         agent_id = self._normalize_optional_agent(agent) if agent is not None else None
         with self._lock:
             out: List[Dict[str, Any]] = []
             for r in self._active_turns.values():
                 if r.status != "running":
+                    continue
+                if not self._matches_conversation(r, conversation_id):
                     continue
                 if room_id is not None and r.room_id != room_id:
                     continue
@@ -776,6 +873,7 @@ class TurnManager:
         *,
         agent: Optional[str] = None,
         reason: str = "在面板中手动取消",
+        conversation_id: Optional[str] = None,
     ) -> List[TurnRecord]:
         """Cancel all matching running turns in a room (used by UI panel / cross-process cancel)."""
         agent_id = self._normalize_optional_agent(agent) if agent is not None else None
@@ -783,6 +881,8 @@ class TurnManager:
         with self._lock:
             for rec in self._active_turns.values():
                 if rec.status != "running" or rec.room_id != room_id:
+                    continue
+                if not self._matches_conversation(rec, conversation_id):
                     continue
                 if agent_id is not None and rec.agent != agent_id:
                     continue
@@ -800,17 +900,33 @@ class TurnManager:
         room_id: Optional[str] = None,
         agent: Optional[str] = None,
         reason: str = "用户请求中止",
+        *,
+        conversation_id: Optional[str] = None,
     ) -> Optional[TurnRecord]:
         agent_id = self._normalize_optional_agent(agent) if agent is not None else None
         target: Optional[TurnRecord] = None
         with self._lock:
-            candidates = [r for r in self._active_turns.values() if r.status == "running"]
+            candidates = [
+                r
+                for r in self._active_turns.values()
+                if r.status == "running" and self._matches_conversation(r, conversation_id)
+            ]
             if turn_id:
-                matches = [r for r in candidates if r.turn_id == turn_id and (not agent_id or r.agent == agent_id)]
+                matches = [
+                    r
+                    for r in candidates
+                    if r.turn_id == turn_id
+                    and (not room_id or r.room_id == room_id)
+                    and (not agent_id or r.agent == agent_id)
+                ]
                 target = matches[0] if matches else None
             elif room_id and agent_id:
                 rec = self._active_turns.get((room_id, agent_id))
-                target = rec if (rec and rec.status == "running") else None
+                target = (
+                    rec
+                    if (rec and rec.status == "running" and self._matches_conversation(rec, conversation_id))
+                    else None
+                )
             elif room_id:
                 room_matches = [r for r in candidates if r.room_id == room_id]
                 if len(room_matches) == 1:
@@ -874,45 +990,15 @@ class TurnManager:
         self,
         record: TurnRecord,
         adapter: AgentAdapter,
+        parser: StreamParser,
         store: EventStore,
-        binary_path: str,
+        process: subprocess.Popen,
+        diag_file: BinaryIO,
         workspace: Path,
         message: str,
         progress_cb: Optional[Callable[[int, str], None]],
-        is_cancelled_cb: Optional[Callable[[], bool]],
         on_thread_started: Optional[Callable[..., None]],
     ) -> None:
-        cmd = adapter.build_command(
-            binary_path,
-            mode=record.mode,
-            model=record.model,
-            thread_id=record.thread_id,
-            workspace=workspace,
-        )
-        stdin_payload = adapter.build_stdin_payload(
-            message,
-            mode=record.mode,
-            thread_id=record.thread_id,
-        )
-        child_env = adapter.build_env(binary_path, mode=record.mode)
-        parser = adapter.create_parser(workspace)
-
-        store.add(
-            record.turn_id,
-            "Antigravity",
-            "消息",
-            f"交给 {record.agent_display_name} · {record.mode} ({workspace.name})",
-            message,
-            status="running",
-            meta={
-                "mode": record.mode,
-                "workspace_name": workspace.name,
-                "thread_id": record.thread_id,
-                "room_id": record.room_id,
-                "target_agent": record.agent,
-            },
-        )
-
         turn_failed = ""
         last_error = ""
         stderr_tail = ""
@@ -1033,48 +1119,23 @@ class TurnManager:
                 if uev.is_retry:
                     emit_progress(msg)
 
-        process: Optional[subprocess.Popen] = None
         try:
-            if record.cancel_requested or (is_cancelled_cb is not None and is_cancelled_cb()):
-                record.cancel_requested = True
-                record.status = "cancelled"
-                record.error = record.error or "启动前已取消"
+            with diag_file:
                 store.add(
                     record.turn_id,
-                    "插件",
-                    "状态",
-                    "本轮已取消",
-                    record.error,
-                    status="cancelled",
-                    meta={"agent": record.agent, "agent_display_name": record.agent_display_name},
+                    "Antigravity",
+                    "消息",
+                    f"交给 {record.agent_display_name} · {record.mode} ({workspace.name})",
+                    message,
+                    status="running",
+                    meta={
+                        "mode": record.mode,
+                        "workspace_name": workspace.name,
+                        "thread_id": record.thread_id,
+                        "room_id": record.room_id,
+                        "target_agent": record.agent,
+                    },
                 )
-                return
-
-            with tempfile.TemporaryFile() as prompt_file, tempfile.TemporaryFile() as diag_file:
-                prompt_file.write(stdin_payload.encode("utf-8"))
-                prompt_file.seek(0)
-
-                popen_kwargs: Dict[str, Any] = dict(
-                    stdin=prompt_file,
-                    stdout=subprocess.PIPE,
-                    stderr=diag_file,
-                    cwd=str(workspace),
-                    env=child_env,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                if os.name != "nt":
-                    popen_kwargs["start_new_session"] = True
-
-                process = subprocess.Popen(cmd, **popen_kwargs)
-                with self._lock:
-                    record.process = process
-                    cancel_now = record.cancel_requested or (is_cancelled_cb is not None and is_cancelled_cb())
-                    if cancel_now:
-                        record.cancel_requested = True
-                if cancel_now:
-                    self._terminate_record_process(record)
 
                 watchdog = threading.Timer(record.timeout_seconds, on_timeout)
                 watchdog.daemon = True
@@ -1206,8 +1267,7 @@ class TurnManager:
                     meta=base_status_meta,
                 )
         except Exception as exc:
-            if process is not None:
-                terminate_process(process)
+            terminate_process(process)
             record.status = "cancelled" if record.cancel_requested else "failed"
             record.error = str(exc)
             store.add(
@@ -1223,22 +1283,21 @@ class TurnManager:
             stop_heartbeat.set()
             if watchdog is not None:
                 watchdog.cancel()
-            if process is not None:
+            try:
                 if process.poll() is None or (os.name != "nt" and _pgroup_alive(process.pid)):
                     terminate_process(process, grace_seconds=1.0)
-                if process.stdout is not None:
-                    try:
-                        process.stdout.close()
-                    except OSError:
-                        pass
-            with self._lock:
-                record.finished_at = time.monotonic()
-                record.process = None
-                slot_key = (record.room_id, record.agent)
-                if self._active_turns.get(slot_key) is record:
-                    del self._active_turns[slot_key]
-            self._persist_live_state()
-            record.done_event.set()
+            finally:
+                _close_turn_stream(process.stdout, record.turn_id)
+                with self._lock:
+                    record.finished_at = time.monotonic()
+                    record.process = None
+                    slot_key = (record.room_id, record.agent)
+                    if self._active_turns.get(slot_key) is record:
+                        del self._active_turns[slot_key]
+                try:
+                    self._persist_live_state()
+                finally:
+                    record.done_event.set()
 
     def _record_unified_tool(
         self,

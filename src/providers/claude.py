@@ -313,6 +313,10 @@ class ClaudeAdapter(AgentAdapter):
         icon_id="claude",
         supports_resume=True,
         supports_readonly=True,
+        readonly_mechanism="permission_mode_and_tool_denylist",
+        readonly_summary="权限模式 + 写工具黑名单 (--permission-mode plan --disallowedTools Edit,Write,NotebookEdit，非 OS 沙箱)",
+        work_permission_scope="auto_accept_edits",
+        work_summary="自动批准文件编辑 (--permission-mode acceptEdits)，其余操作遵循本机 Claude 权限配置，无插件层工作区 OS 沙箱",
     )
     requires_thread_id_for_success = False
 

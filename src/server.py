@@ -17,12 +17,11 @@ from .agent_runner import (
     TurnCancelledError,
     TurnManager,
     resolve_workspace,
-    validate_model,
     validate_thread_id,
 )
 from .events import EventStore, resolve_data_dir
 from .http_panel import HttpPanelServer
-from .rooms import RoomManager, validate_room_id
+from .rooms import HOOK_CALL_ID, RoomManager, normalize_tool_arguments, validate_room_id
 
 
 SERVER_NAME = "agent-room"
@@ -73,7 +72,7 @@ def _file_uri_to_path(uri: str) -> Optional[Path]:
 def _build_tools(agent_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     supported = list(agent_ids) if agent_ids else ["codex", "claude", "opencode", "pi"]
     agent_enum_desc = ", ".join(supported)
-    return [
+    tools = [
         {
             "name": "agent_turn",
             "description": (
@@ -133,7 +132,13 @@ def _build_tools(agent_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
                         "type": "string",
                         "enum": ["review", "work"],
                         "default": "review",
-                        "description": "review = read-only sandbox/tools; work = workspace-write mode.",
+                        "description": (
+                            "review = read-only mode (enforcement varies by CLI: Codex OS filesystem sandbox, "
+                            "Pi read-only tool allowlist, Claude plan mode + edit-tool denylist, OpenCode plan agent policy); "
+                            "work = edit/execution mode controlled by each CLI (Codex workspace-write OS sandbox, "
+                            "Claude acceptEdits, configurable OpenCode --auto, Pi full toolset). "
+                            "Inspect `agent_providers` for per-CLI permission details."
+                        ),
                     },
                     "model": {
                         "type": "string",
@@ -179,8 +184,8 @@ def _build_tools(agent_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         {
             "name": "agent_status",
             "description": (
-                "Check status and progress of a running or recent agent turn (filter by `turn_id`, `room_id`, or `agent`), "
-                "or long-poll until it finishes."
+                "Check status and progress of a running or recent agent turn in the current conversation "
+                "(filter by `turn_id`, `room_id`, or `agent`), or long-poll until it finishes."
             ),
             "inputSchema": {
                 "type": "object",
@@ -192,12 +197,17 @@ def _build_tools(agent_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
                     },
                     "room_id": {
                         "type": "string",
-                        "description": "Optional Agent Room ID.",
+                        "description": "Optional Agent Room ID within the current conversation.",
                     },
                     "agent": {
                         "type": "string",
                         "enum": supported,
                         "description": "Optional Coding Agent ID filter.",
+                    },
+                    "workspace": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional workspace path to disambiguate the current conversation.",
                     },
                     "wait_seconds": {
                         "type": "integer",
@@ -211,7 +221,10 @@ def _build_tools(agent_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         },
         {
             "name": "agent_cancel",
-            "description": "Cancel a running agent turn (specify `room_id`, `agent`, or `turn_id` if multiple turns are running).",
+            "description": (
+                "Cancel a running agent turn in the current conversation "
+                "(specify `room_id`, `agent`, or `turn_id` if multiple turns are running)."
+            ),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": False,
@@ -228,6 +241,11 @@ def _build_tools(agent_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
                         "type": "string",
                         "enum": supported,
                         "description": "Optional Coding Agent ID to cancel inside the room.",
+                    },
+                    "workspace": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional workspace path to disambiguate the current conversation.",
                     },
                 },
             },
@@ -304,6 +322,13 @@ def _build_tools(agent_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
             },
         },
     ]
+    for tool in tools:
+        if tool["name"] != "agent_providers":
+            tool["inputSchema"]["properties"][HOOK_CALL_ID] = {
+                "type": "string",
+                "description": "Reserved for the Antigravity PreToolUse hook. Omit when calling this tool.",
+            }
+    return tools
 
 
 class McpServer:
@@ -344,7 +369,7 @@ class McpServer:
             snapshot_provider=self._http_snapshot,
             cancel_handler=self._ui_cancel,
             clear_handler=self._ui_clear,
-            create_room_handler=self._http_create_room,
+            create_room_handler=self._ui_create_room,
         )
 
     def _load_panel_html_bytes(self) -> bytes:
@@ -375,6 +400,21 @@ class McpServer:
             if cid:
                 return cid
         return self.rooms.resolve_conversation_id()
+
+    def _resolve_tool_conversation_id(
+        self,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        *,
+        workspace: Optional[Path] = None,
+    ) -> str:
+        """Consume exact PreToolUse conversation context or fall back to session context."""
+        pending_ctx = self.rooms.pop_pending_call_context(tool_name, arguments)
+        pending_conv = str(pending_ctx.get("conversation_id") or "").strip() if isinstance(pending_ctx, dict) else ""
+        if pending_conv:
+            return pending_conv
+        ws = workspace if workspace is not None else self._parse_optional_workspace(arguments.get("workspace"))
+        return self._resolve_session_conversation_id(workspace=ws)
 
     def _build_panel_snapshot(
         self,
@@ -467,50 +507,33 @@ class McpServer:
     def _http_snapshot(
         self,
         room_id: Optional[str],
-        scope: str,
+        conversation_id: str,
         after_rev: int,
         epoch: Optional[int],
     ) -> Dict[str, Any]:
         return self._build_panel_snapshot(
             room_id=room_id,
-            scope=scope,
+            conversation_id=conversation_id,
             after_rev=after_rev,
             epoch=epoch,
-            max_bytes=POLL_PAGE_MAX_BYTES,
         )
 
-    def _http_create_room(self, title: Optional[str], scope: str) -> Dict[str, Any]:
-        return self._ui_create_room(title=title, conversation_id=None, scope=scope)
-
-    def _ui_create_room(
-        self,
-        *,
-        title: Optional[str] = None,
-        conversation_id: Optional[str] = None,
-        scope: str = "session",
-    ) -> Dict[str, Any]:
-        if scope not in ("session", "all"):
-            scope = "session"
-        conv = (conversation_id or "").strip()
-        if not conv and scope != "all":
-            conv = self._resolve_session_conversation_id()
-        workspace = self.rooms.resolve_workspace_for_conversation(conv or None) or self.turns.default_workspace
+    def _ui_create_room(self, title: Optional[str], conversation_id: str) -> Dict[str, Any]:
+        workspace = self.rooms.resolve_workspace_for_conversation(conversation_id) or self.turns.default_workspace
         meta, _ = self.rooms.resolve_or_create_room(
             workspace=workspace,
             room_title=title,
-            conversation_id=conv or None,
+            conversation_id=conversation_id,
             new_room=True,
             started=False,
         )
         return self._build_panel_snapshot(
             room_id=meta["room_id"],
-            scope=scope,
-            conversation_id=conv if scope != "all" else "",
-            after_rev=0,
+            conversation_id=conversation_id,
             max_bytes=INITIAL_PANEL_MAX_BYTES,
         )
 
-    def _ui_focus_room(self, room_id: Optional[str], conversation_id: Optional[str] = None) -> Dict[str, Any]:
+    def _ui_focus_room(self, room_id: Optional[str], conversation_id: str) -> Dict[str, Any]:
         try:
             rid = validate_room_id(room_id) if room_id else None
         except ValueError:
@@ -520,7 +543,7 @@ class McpServer:
         meta = self.rooms.get_room(rid)
         if meta is None:
             return {"focused": False, "room_id": rid}
-        conv = (conversation_id or "").strip() or self._resolve_session_conversation_id()
+        conv = conversation_id
         # Only update active_by_conversation when switching within the same conversation while idle
         if not conv or meta.get("conversation_id") != conv:
             return {"focused": False, "room_id": rid}
@@ -530,11 +553,21 @@ class McpServer:
         self.rooms.touch_room(rid, conversation_id=conv)
         return {"focused": True, "room_id": rid}
 
-    def _ui_cancel(self, room_id: Optional[str] = None, agent: Optional[str] = None) -> Dict[str, Any]:
+    def _ui_cancel(
+        self,
+        room_id: Optional[str],
+        conversation_id: str,
+        agent: Optional[str] = None,
+    ) -> Dict[str, Any]:
         try:
             rid = validate_room_id(room_id) if room_id else None
             if rid:
-                cancelled_list = self.turns.cancel_room(rid, agent=agent, reason="在面板中手动取消")
+                cancelled_list = self.turns.cancel_room(
+                    rid,
+                    agent=agent,
+                    reason="在面板中手动取消",
+                    conversation_id=conversation_id,
+                )
                 if not cancelled_list:
                     return {"cancelled": False, "message": "当前房间没有运行中的 Agent 任务。"}
                 return {
@@ -543,25 +576,25 @@ class McpServer:
                     "turn_id": cancelled_list[0].turn_id,
                     "cancelled_turns": [c.turn_id for c in cancelled_list],
                 }
-            cancelled = self.turns.cancel(agent=agent, reason="在面板中手动取消")
+            cancelled = self.turns.cancel(
+                agent=agent,
+                reason="在面板中手动取消",
+                conversation_id=conversation_id,
+            )
         except ValueError as exc:
             return {"cancelled": False, "message": str(exc)}
         if cancelled is None:
             return {"cancelled": False, "message": "当前房间没有运行中的 Agent 任务。"}
         return {"cancelled": True, "turn_id": cancelled.turn_id, "room_id": cancelled.room_id}
 
-    def _ui_clear(self, room_id: Optional[str] = None) -> Dict[str, Any]:
+    def _ui_clear(self, room_id: Optional[str], conversation_id: str) -> Dict[str, Any]:
         rid = validate_room_id(room_id) if room_id else None
-        if rid is None:
-            selected, _ = self.rooms.resolve_panel_view(scope="all")
-            rid = selected["room_id"] if selected else None
-        if rid is not None:
-            rev = self.rooms.get_store(rid).clear()
-            return {"cleared": True, "room_id": rid, "rev": rev}
-        if self.events is not None:
-            rev = self.events.clear()
-            return {"cleared": True, "room_id": None, "rev": rev}
-        return {"cleared": True, "room_id": None, "rev": 0}
+        selected, _ = self.rooms.resolve_panel_view(room_id=rid, conversation_id=conversation_id)
+        if selected is None or (rid and selected["room_id"] != rid):
+            return {"cleared": False, "room_id": rid, "rev": 0}
+        rid = selected["room_id"]
+        rev = self.rooms.get_store(rid).clear()
+        return {"cleared": True, "room_id": rid, "rev": rev}
 
     def send(self, message: Dict[str, Any]) -> None:
         encoded = json.dumps(message, ensure_ascii=True).encode("utf-8") + b"\n"
@@ -755,7 +788,10 @@ class McpServer:
                 },
             )
         elif method == "tools/call":
-            self._handle_tool_call(request_id, params)
+            try:
+                self._handle_tool_call(request_id, params)
+            except ValueError as exc:
+                self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": str(exc)}]})
         else:
             self.error(request_id, -32601, f"Unknown method: {method}")
 
@@ -797,19 +833,26 @@ class McpServer:
 
     def _handle_tool_call(self, request_id: Any, params: Dict[str, Any]) -> None:
         name = params.get("name")
+        if not isinstance(name, str):
+            self.error(request_id, -32602, "Tool name must be a string")
+            return
+        name = name.strip()
         raw_args = params.get("arguments")
-        if raw_args is None:
-            arguments: Dict[str, Any] = {}
-        elif isinstance(raw_args, dict):
-            arguments = raw_args
-        else:
+        if raw_args is not None and not isinstance(raw_args, dict):
             self.error(request_id, -32602, "Tool arguments must be a JSON object")
             return
+        arguments = normalize_tool_arguments(name, raw_args)
 
         meta = params.get("_meta")
         progress_token = meta.get("progressToken") if isinstance(meta, dict) else None
         if progress_token is not None and not _is_valid_jsonrpc_id(progress_token):
             progress_token = None
+
+        if name in ("agent_room_poll", "agent_room_cancel", "agent_room_clear", "agent_room_create", "agent_room_focus"):
+            conv_val = self._resolve_tool_conversation_id(name, arguments)
+            supplied = arguments.get("conversation_id")
+            if supplied is not None and supplied != conv_val:
+                raise ValueError("Panel conversation does not match the current conversation.")
 
         if name == "agent_turn":
             self._call_agent_turn(request_id, arguments, progress_token)
@@ -826,15 +869,15 @@ class McpServer:
         elif name == "room_report":
             self._call_room_report(request_id, arguments)
         elif name == "agent_room_poll":
-            self._call_ui_poll(request_id, arguments)
+            self._call_ui_poll(request_id, arguments, conv_val)
         elif name == "agent_room_cancel":
-            res = self._ui_cancel(arguments.get("room_id"), agent=arguments.get("agent"))
+            res = self._ui_cancel(arguments.get("room_id"), agent=arguments.get("agent"), conversation_id=conv_val)
             self.reply(
                 request_id,
                 {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}], "structuredContent": res},
             )
         elif name == "agent_room_clear":
-            res = self._ui_clear(arguments.get("room_id"))
+            res = self._ui_clear(arguments.get("room_id"), conversation_id=conv_val)
             self.reply(
                 request_id,
                 {"content": [{"type": "text", "text": json.dumps(res)}], "structuredContent": res},
@@ -842,11 +885,7 @@ class McpServer:
         elif name == "agent_room_create":
             raw_title = arguments.get("title")
             title_val = raw_title if isinstance(raw_title, str) and raw_title.strip() else None
-            raw_conv = arguments.get("conversation_id")
-            conv_val = raw_conv if isinstance(raw_conv, str) and raw_conv.strip() else None
-            raw_scope = arguments.get("scope", "session")
-            scope_val = raw_scope if raw_scope in ("session", "all") else "session"
-            snap = self._ui_create_room(title=title_val, conversation_id=conv_val, scope=scope_val)
+            snap = self._ui_create_room(title=title_val, conversation_id=conv_val)
             self.reply(
                 request_id,
                 {
@@ -855,8 +894,6 @@ class McpServer:
                 },
             )
         elif name == "agent_room_focus":
-            raw_conv = arguments.get("conversation_id")
-            conv_val = raw_conv if isinstance(raw_conv, str) and raw_conv.strip() else None
             res = self._ui_focus_room(arguments.get("room_id"), conversation_id=conv_val)
             self.reply(
                 request_id,
@@ -915,33 +952,12 @@ class McpServer:
                 if _is_cancelled():
                     return
                 try:
-                    # Pre-validate basic fields before creating/resolving a room
-                    message = arguments.get("message")
-                    if not isinstance(message, str) or not message.strip():
-                        raise ValueError("message must contain the request and relevant conversation context.")
-                    mode = arguments.get("mode", "review")
-                    if mode not in ("review", "work"):
-                        raise ValueError("mode must be 'review' or 'work'.")
-                    if mode == "work" and not self.turns.allow_edits:
-                        raise ValueError(
-                            "Workspace edits are disabled. Enable AGENT_ROOM_ALLOW_EDITS=true or pass --allow-edits."
-                        )
-                    thread_id = validate_thread_id(arguments.get("thread_id"))
-                    validate_model(arguments.get("model"))
-                    req_room_id = validate_room_id(arguments.get("room_id"))
                     raw_agent = arguments.get("agent")
-                    if raw_agent is not None:
-                        if not isinstance(raw_agent, str) or not raw_agent.strip():
-                            raise ValueError("agent must be a non-empty string.")
-                        # Validate requested agent before creating/resolving a room
-                        explicit_agent = self.turns.registry.normalize_id(raw_agent)
-                    else:
-                        explicit_agent = None
+                    explicit_agent = self.turns.registry.normalize_id(raw_agent) if raw_agent is not None else None
+                    thread_id = validate_thread_id(arguments.get("thread_id"))
                     room_title = arguments.get("room_title")
                     if room_title is not None and not isinstance(room_title, str):
                         raise ValueError("room_title must be a string.")
-                    new_room = bool(arguments.get("new_room", False))
-
                     workspace = resolve_workspace(
                         arguments.get("workspace"),
                         self.turns.default_workspace,
@@ -952,30 +968,35 @@ class McpServer:
                         return
 
                     conv_id = pending_conv_id or self.rooms.resolve_conversation_id(workspace=workspace)
-                    room_meta, room_store = self.rooms.resolve_or_create_room(
+                    with self.rooms.prepare_room(
                         workspace=workspace,
-                        room_id=req_room_id,
+                        room_id=arguments.get("room_id"),
                         room_title=room_title,
                         thread_id=thread_id,
                         agent=explicit_agent,
                         conversation_id=conv_id,
-                        new_room=new_room,
-                        mode=mode,
-                        started=True,
-                    )
+                        new_room=arguments.get("new_room", False),
+                    ) as (meta, store, commit):
+                        default_agent = meta.get("default_agent")
+                        if thread_id and explicit_agent is None:
+                            default_agent = next(
+                                (agent for agent, tid in meta["threads"].items() if tid == thread_id), default_agent,
+                            )
+                        record = self.turns.start_turn(
+                            arguments,
+                            room_id=meta["room_id"],
+                            room_title=meta["title"],
+                            room_default_agent=default_agent,
+                            conversation_id=conv_id,
+                            event_store=store,
+                            resolved_workspace=workspace,
+                            request_id=request_id,
+                            progress_cb=progress_cb,
+                            is_cancelled_cb=_is_cancelled,
+                            on_thread_started=self.rooms.bind_thread,
+                            on_process_started=commit,
+                        )
 
-                    record = self.turns.start_turn(
-                        arguments,
-                        room_id=room_meta["room_id"],
-                        room_title=room_meta["title"],
-                        room_default_agent=room_meta.get("default_agent"),
-                        event_store=room_store,
-                        resolved_workspace=workspace,
-                        request_id=request_id,
-                        progress_cb=progress_cb,
-                        is_cancelled_cb=_is_cancelled,
-                        on_thread_started=self.rooms.bind_thread,
-                    )
                 except TurnCancelledError:
                     return
                 except Exception as exc:
@@ -1024,7 +1045,14 @@ class McpServer:
             default_tag = " [默认]" if p.get("default") else ""
             ver = f" · {p['version']}" if p.get("version") else ""
             bpath = f" · `{p['binary_path']}`" if p.get("binary_path") else ""
-            lines.append(f"- {p['display_name']} (`{p['id']}`){default_tag}: {status}{ver}{bpath}")
+            perms = p.get("permissions") if isinstance(p.get("permissions"), dict) else {}
+            perm_parts = []
+            if perms.get("readonly_summary"):
+                perm_parts.append(f"review: {perms['readonly_summary']}")
+            if perms.get("work_summary"):
+                perm_parts.append(f"work: {perms['work_summary']}")
+            perm_suffix = (" · " + " | ".join(perm_parts)) if perm_parts else ""
+            lines.append(f"- {p['display_name']} (`{p['id']}`){default_tag}: {status}{ver}{bpath}{perm_suffix}")
         self.reply(
             request_id,
             {
@@ -1034,14 +1062,18 @@ class McpServer:
         )
 
     def _call_agent_status(self, request_id: Any, arguments: Dict[str, Any]) -> None:
+        # Resolve conversation ownership synchronously before any background waiter starts
+        conv_id = self._resolve_tool_conversation_id("agent_status", arguments)
         turn_id = arguments.get("turn_id")
-        room_id = arguments.get("room_id")
+        raw_room_id = arguments.get("room_id")
         agent = arguments.get("agent")
         if turn_id is not None and not isinstance(turn_id, str):
             self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": "turn_id must be a string."}]})
             return
-        if room_id is not None and not isinstance(room_id, str):
-            self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": "room_id must be a string."}]})
+        try:
+            room_id = validate_room_id(raw_room_id) if raw_room_id is not None else None
+        except ValueError as exc:
+            self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": str(exc)}]})
             return
         if agent is not None:
             if not isinstance(agent, str):
@@ -1059,11 +1091,16 @@ class McpServer:
         wait_seconds = float(min(120, raw_wait))
 
         def waiter() -> None:
-            record = self.turns.get_turn(turn_id=turn_id, room_id=room_id, agent=agent)
+            record = self.turns.get_turn(
+                turn_id=turn_id,
+                room_id=room_id,
+                agent=agent,
+                conversation_id=conv_id,
+            )
             if record is None:
-                active_list = self.turns.active_summaries()
+                active_list = self.turns.active_summaries(conversation_id=conv_id)
                 filter_desc = turn_id or room_id or agent
-                msg = f"未找到轮次 {filter_desc}。" if filter_desc else "当前没有运行中或历史 Agent 轮次。"
+                msg = f"未找到轮次 {filter_desc}。" if filter_desc else "当前对话没有运行中或历史 Agent 轮次。"
                 self.reply(
                     request_id,
                     {"content": [{"type": "text", "text": msg}], "structuredContent": {"found": False, "active_turns": active_list}},
@@ -1073,7 +1110,7 @@ class McpServer:
                 record.done_event.wait(timeout=wait_seconds)
             summary = record.to_summary(include_answer=True)
             summary["found"] = True
-            summary["active_turns"] = self.turns.active_summaries()
+            summary["active_turns"] = self.turns.active_summaries(conversation_id=conv_id)
             is_error = record.status in ("failed", "cancelled", "timed_out")
             self.reply(
                 request_id,
@@ -1090,20 +1127,28 @@ class McpServer:
             waiter()
 
     def _call_agent_cancel(self, request_id: Any, arguments: Dict[str, Any]) -> None:
+        conv_id = self._resolve_tool_conversation_id("agent_cancel", arguments)
         turn_id = arguments.get("turn_id")
-        room_id = arguments.get("room_id")
+        raw_room_id = arguments.get("room_id")
         agent = arguments.get("agent")
         if turn_id is not None and not isinstance(turn_id, str):
             self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": "turn_id must be a string."}]})
             return
-        if room_id is not None and not isinstance(room_id, str):
-            self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": "room_id must be a string."}]})
+        try:
+            room_id = validate_room_id(raw_room_id) if raw_room_id is not None else None
+        except ValueError as exc:
+            self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": str(exc)}]})
             return
         if agent is not None and not isinstance(agent, str):
             self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": "agent must be a string."}]})
             return
         try:
-            record = self.turns.cancel(turn_id=turn_id, room_id=room_id, agent=agent)
+            record = self.turns.cancel(
+                turn_id=turn_id,
+                room_id=room_id,
+                agent=agent,
+                conversation_id=conv_id,
+            )
         except ValueError as exc:
             self.reply(request_id, {"isError": True, "content": [{"type": "text", "text": str(exc)}]})
             return
@@ -1111,7 +1156,7 @@ class McpServer:
             self.reply(
                 request_id,
                 {
-                    "content": [{"type": "text", "text": "当前没有匹配的运行中 Agent 轮次。"}],
+                    "content": [{"type": "text", "text": "当前对话没有匹配的运行中 Agent 轮次。"}],
                     "structuredContent": {"cancelled": False},
                 },
             )
@@ -1186,7 +1231,7 @@ class McpServer:
         conv_id = pending_conv or self._resolve_session_conversation_id(workspace=ws)
         if room_id:
             target = self.rooms.get_room(room_id)
-            if target and (not conv_id or target.get("conversation_id") == conv_id):
+            if target and (target.get("conversation_id") or "") == conv_id:
                 self.rooms.touch_room(room_id, conversation_id=conv_id or None)
 
         snap = self._build_panel_snapshot(
@@ -1211,7 +1256,7 @@ class McpServer:
                     f"thread: {act['thread_id'] or 'pending'}。"
                 )
         if open_http:
-            url = self._http_panel.open(room_id=snap["room_id"], scope="session")
+            url = self._http_panel.open(room_id=snap["room_id"], conversation_id=conv_id)
             snap["http_url"] = url
             lines.append(f"本地浏览器备用地址（仅限本机）：{url}")
         else:
@@ -1243,10 +1288,13 @@ class McpServer:
             return
 
         turn_label = (turn or "").strip() or "桌面对话"
-        pending_ctx = self.rooms.pop_pending_call_context("room_report", arguments)
-        pending_conv = str(pending_ctx.get("conversation_id") or "").strip() if isinstance(pending_ctx, dict) else ""
-        conv_id = pending_conv or self._resolve_session_conversation_id()
-        selected, _ = self.rooms.resolve_panel_view(room_id=raw_room_id, conversation_id=conv_id, scope="session")
+        conv_id = self._resolve_tool_conversation_id("room_report", arguments)
+        if raw_room_id is not None:
+            selected = self.rooms.get_room(raw_room_id)
+            if selected is None or (selected.get("conversation_id") or "") != conv_id:
+                raise ValueError(f"Room `{raw_room_id}` does not belong to the current conversation.")
+        else:
+            selected, _ = self.rooms.resolve_panel_view(conversation_id=conv_id)
         if selected is not None:
             store = self.rooms.get_store(selected["room_id"])
             store.add(
@@ -1279,19 +1327,14 @@ class McpServer:
             )
         self.reply(request_id, {"content": [{"type": "text", "text": "已记录"}]})
 
-    def _call_ui_poll(self, request_id: Any, arguments: Dict[str, Any]) -> None:
+    def _call_ui_poll(self, request_id: Any, arguments: Dict[str, Any], conv_id: str) -> None:
         after_rev = arguments.get("after_rev", 0)
         epoch = arguments.get("epoch")
-        scope = arguments.get("scope", "session")
-        if scope not in ("session", "all"):
-            scope = "session"
         raw_room_id = arguments.get("room_id")
         try:
             room_id = validate_room_id(raw_room_id) if raw_room_id else None
         except ValueError:
             room_id = None
-        conv_arg = arguments.get("conversation_id")
-        conv_id = conv_arg if isinstance(conv_arg, str) and conv_arg else None
         if not isinstance(after_rev, int) or isinstance(after_rev, bool) or after_rev < 0:
             after_rev = 0
         if epoch is not None and (not isinstance(epoch, int) or isinstance(epoch, bool)):
@@ -1299,7 +1342,7 @@ class McpServer:
 
         snap = self._build_panel_snapshot(
             room_id=room_id,
-            scope=scope,
+            scope="session",
             conversation_id=conv_id,
             after_rev=after_rev,
             epoch=epoch,

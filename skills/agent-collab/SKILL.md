@@ -17,7 +17,12 @@ Coordinate with local Coding Agent CLIs (**Codex**, **Claude Code**, **OpenCode*
 
 ## Prerequisites & Room Model
 
-- Call `agent_providers` if unsure which Coding Agent CLIs are installed on the user's machine.
+- Call `agent_providers` if unsure which Coding Agent CLIs are installed on the user's machine or to inspect each CLI's permission model (`permissions`).
+- **Permission Model Differences**: `mode="review"` and `mode="work"` are enforced by each CLI differently:
+  - **Codex**: OS-level filesystem sandbox (`-s read-only` / `-s workspace-write`).
+  - **Claude Code**: Permission mode + tool denylist (`plan` + `--disallowedTools Edit,Write,NotebookEdit` in review; `acceptEdits` in work, not an OS workspace sandbox).
+  - **OpenCode**: Agent policy (`--agent plan` in review; `--auto` in work, which **auto-approves all permissions not explicitly denied** in local OpenCode config — broader than workspace file edits, configurable via `AGENT_ROOM_OPENCODE_AUTO=false`).
+  - **Pi**: Tool allowlist (`--tools read,grep,find,ls` in review; full default toolset in work, not an OS path sandbox).
 - Always determine the active project directory and pass it explicitly as `workspace` in `agent_turn` (unless the user specifies another repo).
 - **Default 1 Room per Conversation**: Subsequent `agent_turn` calls in the same conversation automatically reuse the conversation's active Room, storing each agent's session under `threads[agent]`.
 - **Single-Room Multi-Bot Group Chat**: Different agents (e.g. `agent="codex"` and `agent="claude"`) can run `mode="review"` **concurrently inside the same Room** (`room_id`), with distinct brand avatars and independent resumable threads.

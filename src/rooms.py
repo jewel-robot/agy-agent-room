@@ -1,6 +1,7 @@
 """Per-room isolated event stores, room registry, and Antigravity session context routing."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -9,7 +10,7 @@ from pathlib import Path
 import re
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 import uuid
 
 from .events import (
@@ -25,14 +26,29 @@ SAFE_ROOM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$")
 SESSION_CONTEXT_TTL_SECONDS = 1800.0
 PENDING_CALL_TTL_SECONDS = 30.0
 MAX_ROOMS = 80
+HOOK_CALL_ID = "_agent_room_call_id"
+TOOL_DEFAULTS = {
+    "agent_turn": {"mode": "review", "new_room": False},
+    "agent_status": {"wait_seconds": 0},
+    "agent_rooms": {"scope": "session"},
+    "agent_panel": {"open_http": False},
+}
+
+
+def normalize_tool_arguments(tool_name: str, arguments: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Use the same top-level defaults for hook matching and execution."""
+    args = dict(TOOL_DEFAULTS.get(tool_name.strip(), {}))
+    if arguments:
+        args.update((key, value) for key, value in arguments.items() if value is not None)
+    return args
 
 
 def hash_tool_call(tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> str:
     """Deterministic fingerprint for correlating PreToolUse hook calls with MCP tools/call."""
-    payload = {
-        "tool": (tool_name or "").strip(),
-        "args": arguments if isinstance(arguments, dict) else {},
-    }
+    name = tool_name.strip()
+    args = normalize_tool_arguments(name, arguments)
+    args.pop(HOOK_CALL_ID, None)
+    payload = {"tool": name, "args": args}
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:24]
 
@@ -43,10 +59,12 @@ def record_pending_call(
     tool_name: str,
     arguments: Optional[Dict[str, Any]],
     conversation_id: str,
+    call_id: Optional[str] = None,
     workspace_paths: Optional[List[str]] = None,
     cwd: str = "",
 ) -> None:
     """Record exact conversationId immediately before an MCP tool executes (from PreToolUse)."""
+    tool_name = tool_name.strip()
     conv = (conversation_id or "").strip()
     if not conv or not tool_name:
         return
@@ -75,7 +93,8 @@ def record_pending_call(
         fresh.append(
             {
                 "sig": sig,
-                "tool": tool_name.strip(),
+                "tool": tool_name,
+                "call_id": call_id,
                 "conversation_id": conv,
                 "workspace_paths": norm_ws,
                 "ts": now,
@@ -91,12 +110,16 @@ def pop_pending_call_context(
     arguments: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Pop the exact conversationId recorded by PreToolUse for this MCP tool call."""
+    tool_name = tool_name.strip()
     if not tool_name:
         return None
+    call_id = (arguments or {}).get(HOOK_CALL_ID)
+    if call_id is not None and (not isinstance(call_id, str) or not call_id.strip()):
+        raise ValueError("Invalid Agent Room hook call ID.")
     safe_dir = _ensure_private_dir(data_dir)
     lock_path = safe_dir / "rooms.lock"
     pending_path = safe_dir / "pending_calls.json"
-    if not pending_path.exists():
+    if call_id is None and not pending_path.exists():
         return None
     now = time.time()
     sig = hash_tool_call(tool_name, arguments)
@@ -105,29 +128,67 @@ def pop_pending_call_context(
         state = _read_json_safe(pending_path)
         entries = state.get("entries")
         if not isinstance(entries, list):
-            return None
+            entries = []
         fresh = [
             e for e in entries
             if isinstance(e, dict) and (now - float(e.get("ts") or 0)) <= PENDING_CALL_TTL_SECONDS
         ]
-        matched_idx: Optional[int] = None
-        for idx, entry in enumerate(fresh):
-            if entry.get("sig") == sig:
-                matched_idx = idx
-                break
-        if matched_idx is None:
-            # Fallback: exact tool name match within 3s if host normalized optional default args
-            for idx in range(len(fresh) - 1, -1, -1):
-                entry = fresh[idx]
-                if entry.get("tool") == tool_name.strip() and (now - float(entry.get("ts") or 0)) <= 3.0:
-                    matched_idx = idx
-                    break
-        if matched_idx is None:
-            if len(fresh) != len(entries):
+        if call_id is not None:
+            matches = [e for e in fresh if e.get("call_id") == call_id]
+            if len(matches) != 1 or matches[0].get("sig") != sig:
+                raise ValueError("Unknown, expired or mismatched Agent Room hook call ID.")
+            fresh.remove(matches[0])
+            _write_json_atomic(pending_path, {"entries": fresh})
+            return matches[0]
+
+        # Old hosts have no per-call ID. Never consume a tagged request by signature.
+        pending = [e for e in fresh if e.get("tool") == tool_name and not e.get("call_id")]
+        matches = [entry for entry in pending if entry.get("sig") == sig]
+        if tool_name == "agent_rooms" and (arguments or {}).get("scope") == "all":
+            # Global listing is independent of conversation selection.
+            if matches:
+                fresh.remove(matches[0])
                 _write_json_atomic(pending_path, {"entries": fresh})
             return None
-        matched = fresh.pop(matched_idx)
+        if not matches:
+            if len(fresh) != len(entries):
+                _write_json_atomic(pending_path, {"entries": fresh})
+            if any(e.get("sig") == sig for e in fresh):
+                raise ValueError("Missing Agent Room hook call ID. Retry the tool call.")
+            if pending:
+                raise ValueError("Tool arguments differ from the pending hook. Retry with the original arguments.")
+            return None
+
+        # Identical calls can arrive in either order. Reject every affected request,
+        # including the last one, instead of assigning it the remaining conversation.
+        if len({entry.get("conversation_id") for entry in matches}) > 1:
+            for entry in matches:
+                entry["ambiguous"] = True
+        matched = matches[0]
+        fresh.remove(matched)
         _write_json_atomic(pending_path, {"entries": fresh})
+        if matched.get("ambiguous"):
+            raise ValueError("Ambiguous conversation for this tool call. Retry with a distinct room_id or turn_id.")
+        # A cancelled approval can leave an unused, untagged hook behind.
+        ctx = _read_json_safe(safe_dir / "session_context.json")
+        current = ctx.get("last_conversation_id")
+        updated = ctx.get("updated_at")
+        workspace = (arguments or {}).get("workspace")
+        if isinstance(workspace, str) and workspace.strip():
+            raw_ws = workspace.strip()
+            try:
+                ws_key = str(Path(raw_ws).expanduser().resolve())
+            except OSError:
+                ws_key = raw_ws
+            by_workspace = ctx.get("by_workspace") or {}
+            entry = by_workspace.get(ws_key)
+            if not isinstance(entry, dict) and ws_key != raw_ws:
+                entry = by_workspace.get(raw_ws)
+            if isinstance(entry, dict):
+                current = entry.get("conversation_id")
+                updated = entry.get("updated_at")
+        if current and current != matched["conversation_id"] and float(updated or 0) >= matched["ts"]:
+            raise ValueError("Ambiguous conversation after a context change. Retry from the original conversation.")
         return matched
 
 
@@ -547,7 +608,7 @@ class RoomManager:
             for ws_key, entry in by_ws.items():
                 if not isinstance(ws_key, str) or not ws_key.strip() or not isinstance(entry, dict):
                     continue
-                if conv and entry.get("conversation_id") != conv:
+                if (entry.get("conversation_id") or "") != conv:
                     continue
                 ts = float(entry.get("updated_at") or 0)
                 if ts > best_ts:
@@ -555,11 +616,7 @@ class RoomManager:
                     best_ws = ws_key.strip()
 
         if not best_ws:
-            candidates = list(reg["rooms"].values())
-            if conv:
-                same_conv = [m for m in candidates if m.get("conversation_id") == conv and m.get("workspace")]
-                if same_conv:
-                    candidates = same_conv
+            candidates = [m for m in reg["rooms"].values() if (m.get("conversation_id") or "") == conv]
             candidates.sort(key=lambda m: str(m.get("updated_at", "")), reverse=True)
             for m in candidates:
                 ws_val = str(m.get("workspace") or "").strip()
@@ -575,6 +632,36 @@ class RoomManager:
         except OSError:
             return None
 
+    @staticmethod
+    def _room_accessible_for_conv(meta: Dict[str, Any], conv: str) -> bool:
+        """Return True if a room belongs to `conv` (or is an unbound legacy room when `conv` is set)."""
+        room_conv = str(meta.get("conversation_id") or "").strip()
+        if not room_conv:
+            return True
+        return bool(conv) and room_conv == conv
+
+    @staticmethod
+    def _generate_room_title_locked(
+        rooms: Dict[str, Dict[str, Any]],
+        conv: str,
+        workspace: Optional[Path],
+        clean_title: str,
+    ) -> str:
+        if clean_title:
+            return clean_title
+        scope_rooms = [
+            m for m in rooms.values()
+            if (not conv or m.get("conversation_id") == conv)
+        ]
+        existing_titles = {str(m.get("title") or "") for m in scope_rooms}
+        base_name = (workspace.name if workspace is not None and workspace.name else "") or "Agent Room"
+        if base_name not in existing_titles:
+            return base_name
+        idx = 2
+        while f"{base_name} #{idx}" in existing_titles:
+            idx += 1
+        return f"{base_name} #{idx}"
+
     def resolve_or_create_room(
         self,
         *,
@@ -588,16 +675,28 @@ class RoomManager:
         mode: str = "review",
         started: bool = True,
     ) -> Tuple[Dict[str, Any], EventStore]:
-        """Resolve an existing room or create a new isolated room.
+        """Create or select a room outside of an agent launch."""
+        with self.prepare_room(
+            workspace=workspace, room_id=room_id, room_title=room_title, thread_id=thread_id,
+            agent=agent, conversation_id=conversation_id, new_room=new_room, started=started,
+        ) as (meta, store, commit):
+            commit(None)
+            return meta, store
 
-        Default A policy:
-        - Explicit `room_id` always selects that room.
-        - `new_room=True` always creates a fresh room bound to `conversation_id`.
-        - Existing `thread_id` reuses the room owning that thread (for this agent or legacy thread_id).
-        - Otherwise, if `conversation_id` already has an active room (and no different
-          `room_title` was requested), reuse that session's room so 1 Antigravity
-          conversation defaults to 1 clean room.
-        """
+    @contextmanager
+    def prepare_room(
+        self,
+        *,
+        workspace: Optional[Path],
+        room_id: Optional[str],
+        room_title: Optional[str],
+        thread_id: Optional[str],
+        agent: Optional[str],
+        conversation_id: Optional[str],
+        new_room: bool,
+        started: bool = True,
+    ) -> Iterator[Tuple[Dict[str, Any], EventStore, Callable[[Optional[str]], None]]]:
+        """Keep selection and admission under the same registry lock until the CLI starts."""
         explicit_rid = validate_room_id(room_id)
         clean_title = (room_title or "").strip()[:80]
         clean_agent = agent.strip().lower() if isinstance(agent, str) and agent.strip() else None
@@ -609,107 +708,88 @@ class RoomManager:
             reg = self._load_registry_locked()
             rooms = reg["rooms"]
             active_by_conv = reg["active_by_conversation"]
-            chosen_id: Optional[str] = None
-
-            if explicit_rid is not None:
+            chosen_id = explicit_rid
+            if explicit_rid:
                 if explicit_rid not in rooms:
                     raise ValueError(f"Unknown room_id: {explicit_rid}")
-                chosen_id = explicit_rid
-            elif not new_room:
-                if thread_id:
-                    for rid, meta in rooms.items():
-                        threads = meta.get("threads") if isinstance(meta.get("threads"), dict) else {}
-                        if clean_agent and threads.get(clean_agent) == thread_id:
-                            chosen_id = rid
-                            break
-                    if chosen_id is None:
-                        for rid, meta in rooms.items():
-                            threads = meta.get("threads") if isinstance(meta.get("threads"), dict) else {}
-                            if meta.get("thread_id") == thread_id or thread_id in threads.values():
-                                chosen_id = rid
-                                break
-                if chosen_id is None and conv:
-                    candidate_id = active_by_conv.get(conv)
-                    if candidate_id and candidate_id in rooms:
-                        cand = rooms[candidate_id]
-                        # If caller explicitly named a DIFFERENT room_title, spawn a new room
-                        if clean_title and cand.get("title") != clean_title:
-                            chosen_id = None
-                        elif not ws_str or cand.get("workspace") == ws_str or not cand.get("workspace"):
-                            chosen_id = candidate_id
-                    if chosen_id is None and clean_title:
-                        for rid, meta in rooms.items():
-                            if meta.get("conversation_id") == conv and meta.get("title") == clean_title:
-                                chosen_id = rid
-                                break
+                if not self._room_accessible_for_conv(rooms[explicit_rid], conv):
+                    raise ValueError(f"Room `{explicit_rid}` does not belong to the current conversation.")
 
+            # Check ownership even when the caller explicitly selects or creates a room.
+            if thread_id:
+                for rid, meta in rooms.items():
+                    for owner, bound_id in meta["threads"].items():
+                        if bound_id != thread_id or (clean_agent and owner != clean_agent):
+                            continue
+                        if not self._room_accessible_for_conv(meta, conv):
+                            raise ValueError("This thread_id belongs to another conversation.")
+                        if new_room or (chosen_id and chosen_id != rid):
+                            raise ValueError("This thread_id belongs to another room.")
+                        chosen_id = rid
+                        clean_agent = owner
+
+            if not chosen_id and not new_room and conv:
+                active = active_by_conv.get(conv)
+                candidate = rooms.get(active)
+                if (
+                    candidate
+                    and self._room_accessible_for_conv(candidate, conv)
+                    and (not clean_title or candidate.get("title") == clean_title)
+                    and (not ws_str or not candidate.get("workspace") or candidate["workspace"] == ws_str)
+                ):
+                    chosen_id = active
+                elif clean_title:
+                    for rid, meta in rooms.items():
+                        if meta.get("conversation_id") != conv or meta.get("title") != clean_title:
+                            continue
+                        if ws_str and meta.get("workspace") and meta["workspace"] != ws_str:
+                            continue
+                        chosen_id = rid
+                        break
+
+            creating = chosen_id is None
             if chosen_id is None:
                 chosen_id = "rm-" + uuid.uuid4().hex[:8]
-                # Generate concise, collision-free human-readable title
-                if clean_title:
-                    title = clean_title
-                else:
-                    scope_rooms = [
-                        m for m in rooms.values()
-                        if (not conv or m.get("conversation_id") == conv)
-                    ]
-                    existing_titles = {str(m.get("title") or "") for m in scope_rooms}
-                    base_name = (workspace.name if workspace is not None and workspace.name else "") or "Agent Room"
-                    if base_name not in existing_titles:
-                        title = base_name
-                    else:
-                        idx = 2
-                        while f"{base_name} #{idx}" in existing_titles:
-                            idx += 1
-                        title = f"{base_name} #{idx}"
-
-                init_threads: Dict[str, str] = {}
-                if thread_id:
-                    init_threads[clean_agent or "codex"] = thread_id
+                title = self._generate_room_title_locked(rooms, conv, workspace, clean_title)
 
                 rooms[chosen_id] = {
                     "room_id": chosen_id,
                     "title": title,
-                    "workspace": ws_str,
-                    "conversation_id": conv,
-                    "default_agent": clean_agent or ("codex" if thread_id else None),
-                    "thread_id": thread_id,
-                    "threads": init_threads,
-                    "started": bool(started or thread_id),
+                    "default_agent": None,
+                    "thread_id": None,
+                    "threads": {},
                     "created_at": now,
-                    "updated_at": now,
                 }
-            else:
-                meta = rooms[chosen_id]
-                meta["updated_at"] = now
-                if clean_title:
-                    meta["title"] = clean_title
-                if ws_str and not meta.get("workspace"):
-                    meta["workspace"] = ws_str
-                if clean_agent and not meta.get("default_agent"):
-                    meta["default_agent"] = clean_agent
-                if thread_id:
-                    threads = meta.get("threads")
-                    if not isinstance(threads, dict):
-                        threads = {}
-                        meta["threads"] = threads
-                    agent_key = clean_agent or meta.get("default_agent") or "codex"
-                    if agent_key not in threads:
-                        threads[agent_key] = thread_id
-                    if not meta.get("thread_id"):
-                        meta["thread_id"] = thread_id
-                if started or thread_id:
-                    meta["started"] = True
-                if conv and not meta.get("conversation_id"):
-                    meta["conversation_id"] = conv
-
+            meta = rooms[chosen_id]
+            if ws_str and meta.get("workspace") and meta["workspace"] != ws_str:
+                raise ValueError("This room belongs to another workspace.")
+            meta["updated_at"] = now
+            meta["title"] = clean_title or meta["title"]
+            meta["workspace"] = ws_str or meta.get("workspace", "")
+            meta["conversation_id"] = conv
+            meta["started"] = bool(started or thread_id or meta.get("started"))
             if conv:
                 active_by_conv[conv] = chosen_id
             reg["focused_room_id"] = chosen_id
-            self._save_registry_locked(reg)
-            room_meta = _normalize_room_meta(rooms[chosen_id])
 
-        return room_meta, self.get_store(room_meta["room_id"])
+            def commit(agent_id: Optional[str]) -> None:
+                owner = agent_id or clean_agent or meta.get("default_agent")
+                if thread_id:
+                    owner = owner or "codex"
+                    meta["threads"][owner] = thread_id
+                    meta["thread_id"] = thread_id
+                if not meta.get("default_agent"):
+                    meta["default_agent"] = owner
+                self._save_registry_locked(reg)
+
+            store = self.get_store(chosen_id)
+            try:
+                yield meta, store, commit
+            except Exception:
+                if creating:
+                    with self._lock:
+                        self._stores.pop(chosen_id, None)
+                raise
 
     def bind_thread(self, room_id: str, thread_id: str, agent: str = "codex") -> None:
         rid = validate_room_id(room_id)
@@ -769,26 +849,13 @@ class RoomManager:
                     key=lambda m: (str(m.get("created_at", "")), str(m.get("room_id", ""))),
                     reverse=True,
                 )
-            elif not conv:
-                # Strict session isolation: never leak rooms from other conversations when conv is unknown
-                if explicit_rid and explicit_rid in rooms:
-                    visible = [dict(rooms[explicit_rid])]
-                else:
-                    visible = []
             else:
-                # Session view: strictly ONLY rooms belonging to this conversation (oldest -> newest)
                 visible = sorted(
-                    (dict(m) for m in rooms.values() if m.get("conversation_id") == conv),
+                    (dict(m) for m in rooms.values() if (m.get("conversation_id") or "") == conv),
                     key=lambda m: (str(m.get("created_at", "")), str(m.get("room_id", ""))),
                 )
-                if explicit_rid and explicit_rid in rooms and rooms[explicit_rid].get("conversation_id") == conv:
-                    if not any(m["room_id"] == explicit_rid for m in visible):
-                        visible.append(dict(rooms[explicit_rid]))
 
-            selected: Optional[Dict[str, Any]] = None
-            if explicit_rid and explicit_rid in rooms:
-                if scope == "all" or not conv or rooms[explicit_rid].get("conversation_id") == conv:
-                    selected = dict(rooms[explicit_rid])
+            selected = next((m for m in visible if m["room_id"] == explicit_rid), None)
             if selected is None and conv and scope != "all":
                 active_id = active_by_conv.get(conv)
                 if active_id and active_id in rooms and rooms[active_id].get("conversation_id") == conv:

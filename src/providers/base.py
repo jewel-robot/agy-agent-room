@@ -139,6 +139,10 @@ class AgentMeta:
     icon_id: str
     supports_resume: bool = True
     supports_readonly: bool = True
+    readonly_mechanism: str = "tool_restriction"
+    readonly_summary: str = ""
+    work_permission_scope: str = "cli_controlled"
+    work_summary: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -148,6 +152,12 @@ class AgentMeta:
             "icon_id": self.icon_id,
             "supports_resume": self.supports_resume,
             "supports_readonly": self.supports_readonly,
+            "permissions": {
+                "readonly_mechanism": self.readonly_mechanism,
+                "readonly_summary": self.readonly_summary,
+                "work_permission_scope": self.work_permission_scope,
+                "work_summary": self.work_summary,
+            },
         }
 
 
@@ -195,8 +205,10 @@ class AgentAdapter:
         candidate = explicit_path or os.environ.get(self.meta.env_path_var)
         if candidate:
             resolved = Path(candidate).expanduser()
-            if not resolved.exists():
+            if not resolved.exists() or not resolved.is_file():
                 raise ValueError(f"Configured {self.meta.display_name} executable not found: {candidate}")
+            if os.name != "nt" and not os.access(str(resolved), os.X_OK):
+                raise ValueError(f"Configured {self.meta.display_name} executable is not executable: {candidate}")
             return str(resolved)
 
         names = self._platform_binary_names()

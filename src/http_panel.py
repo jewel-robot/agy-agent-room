@@ -17,8 +17,8 @@ class HttpPanelServer:
         *,
         html_loader: Callable[[], bytes],
         snapshot_provider: Callable[[Optional[str], str, int, Optional[int]], Dict[str, Any]],
-        cancel_handler: Callable[[Optional[str]], Dict[str, Any]],
-        clear_handler: Callable[[Optional[str]], Dict[str, Any]],
+        cancel_handler: Callable[[Optional[str], str], Dict[str, Any]],
+        clear_handler: Callable[[Optional[str], str], Dict[str, Any]],
         create_room_handler: Optional[Callable[[Optional[str], str], Dict[str, Any]]] = None,
     ) -> None:
         self.html_loader = html_loader
@@ -26,11 +26,11 @@ class HttpPanelServer:
         self.cancel_handler = cancel_handler
         self.clear_handler = clear_handler
         self.create_room_handler = create_room_handler
-        self.token = secrets.token_urlsafe(32)
+        self._tokens: Dict[str, str] = {}
         self._lock = threading.Lock()
         self._http: Optional[ThreadingHTTPServer] = None
 
-    def open(self, *, room_id: Optional[str] = None, scope: str = "session") -> str:
+    def open(self, *, conversation_id: str, room_id: Optional[str] = None) -> str:
         panel = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -52,10 +52,13 @@ class HttpPanelServer:
 
             def _check_auth(self) -> bool:
                 auth = self.headers.get("Authorization", "")
-                if not secrets.compare_digest(auth, "Bearer " + panel.token):
-                    self.send_error(403)
-                    return False
-                return True
+                with panel._lock:
+                    for conv, token in panel._tokens.items():
+                        if secrets.compare_digest(auth.encode(), b"Bearer " + token.encode()):
+                            self.conversation_id = conv
+                            return True
+                self.send_error(403)
+                return False
 
             def _send_bytes(self, body: bytes, mime: str, *, is_html: bool = False) -> None:
                 self.send_response(200)
@@ -94,7 +97,6 @@ class HttpPanelServer:
                     after_rev = 0
                     epoch: Optional[int] = None
                     room_param: Optional[str] = None
-                    scope_param = "all"
                     try:
                         if "after" in qs and qs["after"]:
                             after_rev = int(qs["after"][0])
@@ -105,9 +107,7 @@ class HttpPanelServer:
                         epoch = None
                     if "room" in qs and qs["room"]:
                         room_param = qs["room"][0] or None
-                    if "scope" in qs and qs["scope"] and qs["scope"][0] in ("session", "all"):
-                        scope_param = qs["scope"][0]
-                    snap = panel.snapshot_provider(room_param, scope_param, after_rev, epoch)
+                    snap = panel.snapshot_provider(room_param, self.conversation_id, after_rev, epoch)
                     body = json.dumps(snap, ensure_ascii=False).encode("utf-8")
                     self._send_bytes(body, "application/json")
                     return
@@ -121,17 +121,16 @@ class HttpPanelServer:
                 qs = parse_qs(parsed.query)
                 room_param = qs["room"][0] if ("room" in qs and qs["room"]) else None
                 if parsed.path == "/cancel":
-                    payload = panel.cancel_handler(room_param)
+                    payload = panel.cancel_handler(room_param, self.conversation_id)
                     self._send_bytes(json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json")
                     return
                 if parsed.path == "/clear":
-                    payload = panel.clear_handler(room_param)
+                    payload = panel.clear_handler(room_param, self.conversation_id)
                     self._send_bytes(json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json")
                     return
                 if parsed.path == "/rooms" and panel.create_room_handler is not None:
                     title_param = qs["title"][0] if ("title" in qs and qs["title"]) else None
-                    scope_param = qs["scope"][0] if ("scope" in qs and qs["scope"] and qs["scope"][0] in ("session", "all")) else "all"
-                    payload = panel.create_room_handler(title_param, scope_param)
+                    payload = panel.create_room_handler(title_param, self.conversation_id)
                     self._send_bytes(json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json")
                     return
                 self.send_error(404)
@@ -141,18 +140,17 @@ class HttpPanelServer:
                 self._http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
                 self._http.daemon_threads = True
                 threading.Thread(target=self._http.serve_forever, daemon=True, name="agent-room-http").start()
-            query_parts = []
-            if room_id:
-                query_parts.append(f"room={room_id}")
-            if scope:
-                query_parts.append(f"scope={scope}")
-            qstr = ("?" + "&".join(query_parts)) if query_parts else ""
-            return f"http://127.0.0.1:{self._http.server_port}/{qstr}#{self.token}"
+            if conversation_id not in self._tokens:
+                self._tokens[conversation_id] = secrets.token_urlsafe(32)
+            token = self._tokens[conversation_id]
+            query = f"?room={room_id}&scope=session" if room_id else "?scope=session"
+            return f"http://127.0.0.1:{self._http.server_port}/{query}#{token}"
 
     def close(self) -> None:
         with self._lock:
             http = self._http
             self._http = None
+            self._tokens.clear()
         if http is not None:
             try:
                 http.shutdown()

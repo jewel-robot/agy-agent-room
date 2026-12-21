@@ -178,6 +178,10 @@ class CodexAdapter(AgentAdapter):
         icon_id="codex",
         supports_resume=True,
         supports_readonly=True,
+        readonly_mechanism="filesystem_sandbox",
+        readonly_summary="OS 文件系统只读沙箱 (-a never -s read-only)",
+        work_permission_scope="workspace_filesystem_sandbox",
+        work_summary="工作区级文件系统写沙箱 (-a never -s workspace-write)，无交互审批",
     )
     requires_thread_id_for_success = True
 
@@ -186,10 +190,12 @@ class CodexAdapter(AgentAdapter):
         candidate = explicit_path or os.environ.get(self.meta.env_path_var)
         if candidate:
             resolved = Path(candidate).expanduser()
-            if not resolved.exists():
+            if not resolved.exists() or not resolved.is_file():
                 raise ValueError(f"Configured Codex executable not found: {candidate}")
             if os.name == "nt" and resolved.suffix.lower() != ".exe":
                 raise ValueError("--codex must point to codex.exe on Windows.")
+            if os.name != "nt" and not os.access(str(resolved), os.X_OK):
+                raise ValueError(f"Configured Codex executable is not executable: {candidate}")
             return str(resolved)
 
         found = shutil.which("codex.exe" if os.name == "nt" else "codex")

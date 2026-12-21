@@ -269,7 +269,9 @@ class RoomTailCache {
     const reqEpoch = typeof epoch === 'number' && Number.isInteger(epoch) ? epoch : null;
     const reqAfter = typeof afterRev === 'number' && Number.isInteger(afterRev) && afterRev >= 0 ? afterRev : 0;
     const needReset = reqAfter <= 0 || (reqEpoch !== null && reqEpoch !== this.epoch);
-    const candidates = needReset ? this.events : this.events.filter((e) => e.rev > reqAfter);
+    const candidates = (needReset ? this.events.slice() : this.events.filter((e) => e.rev > reqAfter)).sort(
+      (a, b) => a.rev - b.rev
+    );
 
     const budget = Math.max(4096, maxBytes);
     const page = [];
@@ -284,7 +286,12 @@ class RoomTailCache {
       page.push(rec);
       used += sz;
     }
-    const cursorRev = page.length > 0 ? page[page.length - 1].rev : (needReset ? this.rev : Math.max(reqAfter, this.rev));
+    const cursorRev =
+      hasMore && page.length > 0
+        ? page[page.length - 1].rev
+        : needReset
+          ? this.rev
+          : Math.max(reqAfter, this.rev);
     return {
       epoch: this.epoch,
       rev: cursorRev,

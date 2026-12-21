@@ -1,6 +1,7 @@
 """OpenCode CLI adapter (`opencode run --format json`)."""
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -221,7 +222,7 @@ class OpenCodeStreamParser(StreamParser):
 class OpenCodeAdapter(AgentAdapter):
     """Adapter for OpenCode CLI (`opencode run --format json`)."""
 
-    meta = AgentMeta(
+    _meta = AgentMeta(
         id="opencode",
         display_name="OpenCode",
         aliases=("open-code", "oc"),
@@ -230,8 +231,26 @@ class OpenCodeAdapter(AgentAdapter):
         icon_id="opencode",
         supports_resume=True,
         supports_readonly=True,
+        readonly_mechanism="agent_policy",
+        readonly_summary="使用 --agent plan，权限由本机 opencode.json 中的计划模式策略决定",
+        work_permission_scope="auto_approve_not_denied",
+        work_summary="已启用 --auto，自动批准所有未被明确拒绝的权限，包括命令执行",
     )
     requires_thread_id_for_success = False
+
+    @property
+    def auto_approve(self) -> bool:
+        return os.environ.get("AGENT_ROOM_OPENCODE_AUTO", "").strip().lower() not in ("0", "false", "no", "off")
+
+    @property
+    def meta(self) -> AgentMeta:
+        if self.auto_approve:
+            return self._meta
+        return replace(
+            self._meta,
+            work_permission_scope="cli_controlled",
+            work_summary="已关闭 --auto，操作权限由本机 OpenCode 配置决定",
+        )
 
     def build_command(
         self,
@@ -247,7 +266,8 @@ class OpenCodeAdapter(AgentAdapter):
         if standalone_env not in ("0", "false", "no", "off"):
             cmd.append("--standalone")
         if mode == "work":
-            cmd.append("--auto")
+            if self.auto_approve:
+                cmd.append("--auto")
         else:
             cmd += ["--agent", "plan"]
         if model:
