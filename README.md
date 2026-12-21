@@ -74,15 +74,22 @@ antigravity-agent-room/
 - Python 3.8+ 与 Node.js 20+（Sidecar 面板与 CLI 运行环境）
 - 至少安装并登录一个本地 Coding Agent CLI（`codex`、`claude`、`opencode` 或 `pi`）
 
-### 2. 放入 Antigravity 插件目录
+### 2. 安装到 Antigravity 插件目录
 
-**Linux / macOS：**
+**从 GitHub 安装：**
+```bash
+agy plugin install https://github.com/jewel-robot/agy-agent-room
+```
+
+**本地开发（软链接 / Junction）：**
+
+Linux / macOS：
 ```bash
 mkdir -p ~/.gemini/config/plugins
 ln -s /path/to/antigravity-agent-room ~/.gemini/config/plugins/agent-room
 ```
 
-**Windows (PowerShell)：**
+Windows (PowerShell)：
 ```powershell
 New-Item -ItemType Directory -Force "$env:USERPROFILE\.gemini\config\plugins" | Out-Null
 New-Item -ItemType Junction -Path "$env:USERPROFILE\.gemini\config\plugins\agent-room" -Target "D:\path\to\antigravity-agent-room"
@@ -113,3 +120,7 @@ New-Item -ItemType Junction -Path "$env:USERPROFILE\.gemini\config\plugins\agent
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## License
+
+[MIT](LICENSE)

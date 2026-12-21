@@ -1,2 +1,22 @@
+# Python
 __pycache__/
 *.pyc
+*.pyo
+.pytest_cache/
+
+# Logs & packages
+*.log
+*.zip
+
+# Local config & secrets
+/.claude/
+/.codex/
+/.agents/
+/.aws/
+.env
+.env.*
+!.env.example
+
+# OS / editor temp files
+.DS_Store
+*~

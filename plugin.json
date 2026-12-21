@@ -3,6 +3,9 @@
   "displayName": "Agent Room",
   "version": "0.4.0",
   "description": "Collaborate with local Coding Agent CLIs (Codex, Claude Code, OpenCode, Pi) inside Antigravity using isolated multi-bot Rooms, shared resumable threads, automatic tool activity capture, and a live side-pane monitor.",
+  "author": "jewel-robot",
+  "homepage": "https://github.com/jewel-robot/agy-agent-room",
+  "repository": "https://github.com/jewel-robot/agy-agent-room",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "用 agent-collab 让 Codex 和 Claude 在同一个 Agent Room 里并行做一次只读代码审查",
