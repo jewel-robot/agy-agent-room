@@ -31,11 +31,14 @@
   - Sidecar 使用宿主提供的 `window.sidecar.conversationId`。浏览器备用面板的访问令牌绑定到打开面板时的对话。
   - 宿主提供 `toolCall.id` 时，`PreToolUse` 通过 `overwrite` 写入一次性标识 `_agent_room_call_id`。服务端校验标识、工具名和参数，匹配成功后立即消费该记录。标识有效期为 30 秒，过期后需重新发起调用。宿主沿用原有审批流程。
   - 旧版调用按工具名和参数匹配。可选参数的顶层 `null` 与省略该项等效。多个对话的记录发生冲突时，服务端返回错误。查询或取消时可指定 `room_id` 或 `turn_id` 重试。
-  - `room_report` 显式指定房间时只写入当前对话内的目标房间。省略 `room_id` 时使用当前对话的活动房间。
-  - 续接已绑定的 CLI 会话时，服务端核对所属对话、房间和工作区。用户可通过 `thread_id` 导入尚未绑定的终端会话。
+  - `room_report` 将消息写入当前对话的指定房间，省略 `room_id` 时使用活动房间。显式传入的 `workspace` 必须与目标房间的工作区一致。
   - 同一对话在同一工作区并发发起首次审查时共用默认房间。CLI 进程成功启动后，服务端激活房间并开始记录 `PostToolUse` 事件。
-- **单房间多 Bot 群聊 + 四级并发锁**：
-  - 同一房间 `rooms.json` 按 `threads[agent]` 保存各 Agent 独立会话，向后兼容旧 `thread_id`；
+  - 新建房间使用 `new_room=true`，选择已有房间使用 `room_id`。同时指定两者时，`agent_turn` 和 `room_report` 都会返回参数错误。
+  - 每个 Agent 自动续接房间内的当前 CLI 会话。通过 `thread_id` 可以导入终端会话或切回历史会话。服务端核对会话所属的对话、房间、Agent 和工作区，并恢复该会话的阅读位置。
+- **共享上下文与并发控制**
+  - 房间默认使用独立会话。创建房间时，可在 Sidecar 的 `+` 菜单中选择共享房间。通过 `room_report` 或 `agent_turn` 建房时，传入 `share_context=true` 即可启用共享。
+  - 共享内容包括 `room_report` 发布的 `kind="消息"` 记录，以及 CLI 确认完成的最终答复。服务端按发布顺序补充新消息，跳过当前会话自己的回复。每轮最多补充 24 条消息、合计 12000 个字符，优先保留最新内容和明确引用的消息。引用内容作为背景资料，执行权限由本轮模式和 CLI 配置决定。
+  - 并行独立审查时，将 `room_report` 返回的 `uid` 作为各轮共同的 `context_until_uid`。服务端保存会话和游标并发布答复后，`agent_status` 返回 `completed`。保存或发布失败时返回 `failed`，保留原游标。
   - **Tier 1**：同一 `(room_id, agent)` 严格互斥（同一房间内 `codex` 与 `claude` 可并行 `review`）；
   - **Tier 2**：同一 `(agent, thread_id)` 全局互斥（防损坏外部 CLI 会话文件）；
   - **Tier 3**：同一 `workspace` 的 `mode="work"` **跨所有 Agent 全局互斥**（防止写冲突）；
@@ -91,9 +94,9 @@ New-Item -ItemType Junction -Path "$env:USERPROFILE\.gemini\config\plugins\agent
 
 - **MCP 工具**：
   - `agent_providers`：实时探测本机可用 Coding Agent CLI、路径、版本与默认项。
-  - `agent_turn`：支持 `agent`、`room_id`、`room_title`、`new_room`、`mode`、`model`、`thread_id`、`wait_seconds`。
+  - `agent_turn`：支持 `agent`、`room_id`、`room_title`、`new_room`、`share_context`、`context_until_uid`、`mode`、`model`、`thread_id`、`wait_seconds`。
   - `agent_status` / `agent_cancel`：支持按 `turn_id`、`room_id` 与 `agent` 精确查询或中止。
-  - `agent_rooms` / `agent_panel` / `room_report`。
+  - `agent_rooms` 列出房间，`agent_panel` 打开面板，`room_report` 发布消息并返回 `uid`。
 - **环境变量**（可在 [mcp_config.json](mcp_config.json) 的 `env` 中配置）：
   - `AGENT_ROOM_DEFAULT_AGENT`：指定默认 Agent（`codex` / `claude` / `opencode` / `pi`；未设置时自动按优先顺序选择第一个可用 CLI）。
   - `AGENT_ROOM_CODEX_PATH` / `AGENT_ROOM_CLAUDE_PATH` / `AGENT_ROOM_OPENCODE_PATH` / `AGENT_ROOM_PI_PATH`：覆盖对应 CLI 二进制路径。

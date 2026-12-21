@@ -321,12 +321,15 @@ class AgentAdapter:
         *,
         mode: str,
         thread_id: Optional[str] = None,
+        shared_context: Optional[str] = None,
     ) -> str:
         instruction = (
             "Review the supplied material and relevant workspace files. Report findings with evidence."
             if mode == "review"
             else "Carry out the requested task in the workspace and verify your changes."
         )
+        if shared_context:
+            return f"{instruction}\n\n{shared_context}\n\nCurrent task:\n{message}"
         return instruction + "\n\n" + message
 
     def format_resume_command(self, thread_id: Optional[str]) -> Optional[str]:

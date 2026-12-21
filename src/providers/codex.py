@@ -57,7 +57,7 @@ class CodexStreamParser(StreamParser):
             if event_type == "item.completed" and item_type == "agent_message":
                 text = item.get("text")
                 if isinstance(text, str) and text.strip():
-                    out.append(UnifiedEvent(kind="message", text=text, is_final=True))
+                    out.append(UnifiedEvent(kind="message", text=text, is_final=item.get("phase") != "commentary"))
             elif event_type in ("item.started", "item.updated", "item.completed"):
                 tool_ev = self._parse_tool_item(event_type, item)
                 if tool_ev is not None:

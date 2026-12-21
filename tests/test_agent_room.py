@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
 from src import agent_runner
 from src.agent_runner import TurnManager, build_child_env
 from src.events import EventStore, resolve_data_dir
+from src.group_context import build_shared_context
 from src.providers import AgentRegistry
 from src.rooms import (
     HOOK_CALL_ID, RoomManager, hash_tool_call, lookup_active_room_for_conversation,
@@ -44,11 +45,20 @@ import time
 
 mode = os.environ.get("MOCK_CODEX_MODE", "success")
 thread_id = os.environ.get("MOCK_CODEX_THREAD", "11111111-2222-3333-4444-555555555555")
+reply_override = os.environ.get("MOCK_CODEX_REPLY")
+args_log = os.environ.get("MOCK_CODEX_ARGS_FILE")
+if args_log:
+    with open(args_log, "w", encoding="utf-8") as fh:
+        json.dump({"argv": sys.argv[1:]}, fh)
 marker = os.environ.get("MOCK_CODEX_MARKER")
 if marker:
     with open(marker, "w", encoding="utf-8") as fh:
         fh.write("started\n")
 prompt = sys.stdin.read()
+prompt_log = os.environ.get("MOCK_CODEX_PROMPT_FILE")
+if prompt_log:
+    with open(prompt_log, "w", encoding="utf-8") as fh:
+        fh.write(prompt)
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -61,8 +71,32 @@ if mode == "success":
     emit({"type": "item.updated", "item": {"id": "cmd1", "type": "command_execution", "command": "pytest", "aggregated_output": "running..."}})
     emit({"type": "item.completed", "item": {"id": "cmd1", "type": "command_execution", "command": "pytest", "exit_code": 0, "aggregated_output": "1 passed"}})
     emit({"type": "item.completed", "item": None})
-    emit({"type": "item.completed", "item": {"id": "msg1", "type": "agent_message", "text": "Mock reply for: " + prompt.splitlines()[-1]}})
+    reply_text = reply_override if reply_override is not None else ("Mock reply for: " + prompt.splitlines()[-1])
+    emit({"type": "item.completed", "item": {"id": "msg1", "type": "agent_message", "text": reply_text}})
     emit({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 42}})
+    sys.exit(0)
+
+if mode == "partial_fail":
+    emit({"type": "item.completed", "item": {"id": "msg-partial", "type": "agent_message", "text": "partial codex reply"}})
+    emit({"type": "turn.failed", "error": {"message": "Disconnected mid-turn"}})
+    sys.exit(1)
+
+if mode == "fail_resume":
+    emit({"type": "turn.failed", "error": {"message": "Session not found"}})
+    sys.exit(1)
+
+if mode in ("multi_msg_success", "progress_only", "multiple_after_tool", "no_completion", "commentary_only"):
+    emit({"type": "item.completed", "item": {"id": "msg-pre", "type": "agent_message", "text": "Checking files first..."}})
+    emit({"type": "item.started", "item": {"id": "cmd-mm", "type": "command_execution", "command": "ls"}})
+    emit({"type": "item.completed", "item": {"id": "cmd-mm", "type": "command_execution", "command": "ls", "exit_code": 0, "aggregated_output": "ok"}})
+    if mode in ("multiple_after_tool", "commentary_only"):
+        emit({"type": "item.completed", "item": {"type": "agent_message", "text": "Preparing summary",
+              "phase": "commentary" if mode == "commentary_only" else None}})
+    if mode not in ("progress_only", "commentary_only"):
+        final_text = reply_override if reply_override is not None else "Final reviewed answer"
+        emit({"type": "item.completed", "item": {"id": "msg-final", "type": "agent_message", "text": final_text}})
+    if mode != "no_completion":
+        emit({"type": "turn.completed"})
     sys.exit(0)
 
 if mode == "transient_error":
@@ -170,6 +204,23 @@ class PluginBundleTests(unittest.TestCase):
 
 
 class EventStoreTests(unittest.TestCase):
+    def test_restart_retains_public_messages_at_start_of_large_compacted_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            store = EventStore(data_dir=data_dir)
+            baseline = store.add("t1", "Antigravity", "消息", "M1", "baseline", meta={"shared": True})
+            with store.file_path.open("a", encoding="utf-8") as fh:
+                for i in range(599):
+                    fh.write(json.dumps({
+                        "uid": f"tool-{i}", "kind": "工具", "title": "output", "detail": "中" * 2400,
+                    }, ensure_ascii=False) + "\n")
+            self.assertEqual(store.snapshot()["total"], 600)
+            self.assertGreater(store.file_path.stat().st_size, 4 * 1024 * 1024)
+            for _ in range(2):
+                restarted = EventStore(data_dir=data_dir)
+                self.assertEqual([ev["uid"] for ev in restarted.public_messages()], [baseline["uid"]])
+                self.assertEqual(restarted.snapshot()["total"], 600)
+
     def test_upsert_incremental_clear_and_external_tail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp) / "data"
@@ -1089,6 +1140,60 @@ console.log('SIDECAR_STORE_OK');
         result = self._call_tool(3, "room_report", dict(args, room_id=own["room_id"]))
         self.assertFalse(result.get("isError"))
         self.assertEqual(own_store.snapshot()["total"], 1)
+
+    def test_report_matches_explicit_and_active_room_workspace(self) -> None:
+        write_session_context(self.data_dir, conversation_id="A", workspace_paths=[str(self.ws_a), str(self.ws_b)])
+        room, store = self.rooms.resolve_or_create_room(workspace=self.ws_a, conversation_id="A", share_context=True)
+        args = {"kind": "消息", "title": "scope", "detail": "from B", "workspace": str(self.ws_b)}
+        for i, extra in enumerate(({}, {"room_id": room["room_id"]}, {"workspace": str(self.ws_b / "absent")}), 1):
+            result = self._call_tool(i, "room_report", dict(args, **extra))
+            self.assertTrue(result["isError"])
+            self.assertIn("workspace", result["content"][0]["text"])
+        self.assertEqual(store.snapshot()["total"], 0)
+        self.assertEqual(self.rooms.count_rooms(), 1)
+        res = self._call_tool(4, "room_report", dict(args, new_room=True, share_context=True))
+        other = self.rooms.get_room(res["structuredContent"]["room_id"])
+        self.assertEqual(other["workspace"], str(self.ws_b))
+        self.assertEqual(self.rooms.get_store(other["room_id"]).public_messages()[0]["detail"], "from B")
+        self.assertEqual(store.public_messages(), [])
+
+    def test_report_binds_empty_workspace_without_changing_room_focus(self) -> None:
+        first, first_store = self.rooms.resolve_or_create_room(conversation_id="A", started=False)
+        active, active_store = self.rooms.resolve_or_create_room(conversation_id="A", started=False, new_room=True)
+        write_session_context(self.data_dir, conversation_id="A", workspace_paths=[str(self.ws_a), str(self.ws_b)])
+        args = {"kind": "消息", "title": "scope", "detail": "baseline", "workspace": str(self.ws_a)}
+        explicit = dict(args, room_id=first["room_id"])
+        self.assertTrue(self._call_tool(1, "room_report", dict(explicit, share_context=True))["isError"])
+        self.assertEqual(self.rooms.get_room(first["room_id"])["workspace"], "")
+
+        self.assertEqual(self._call_tool(2, "room_report", explicit)["structuredContent"]["room_id"], first["room_id"])
+        self.assertEqual(self._call_tool(3, "room_report", args)["structuredContent"]["room_id"], active["room_id"])
+        for i, (room, store) in enumerate(((first, first_store), (active, active_store)), 4):
+            saved = self.rooms.get_room(room["room_id"])
+            self.assertEqual(saved["workspace"], str(self.ws_a))
+            self.assertFalse(saved["started"])
+            conflict = dict(args, room_id=room["room_id"], workspace=str(self.ws_b))
+            self.assertTrue(self._call_tool(i, "room_report", conflict)["isError"])
+            self.assertEqual(len(store.public_messages()), 1)
+
+    def test_thread_history_normalizes_ids_and_cursors_on_load(self) -> None:
+        room, _ = self.rooms.resolve_or_create_room(conversation_id="A", workspace=self.ws_a)
+        path = self.rooms.registry_path
+        registry = json.loads(path.read_text(encoding="utf-8"))
+        registry["rooms"][room["room_id"]]["thread_history"] = {
+            "  previous-session\t": {"agent": " Codex ", "last_seen_uid": "  previous-uid\n"},
+            "  ": {"agent": "codex", "last_seen_uid": "invalid"},
+            "no-cursor": {"agent": "claude", "last_seen_uid": "  "},
+        }
+        path.write_text(json.dumps(registry), encoding="utf-8")
+        self.assertEqual(self.rooms.get_room(room["room_id"])["thread_history"], {
+            "previous-session": {"agent": "codex", "last_seen_uid": "previous-uid"},
+            "no-cursor": {"agent": "claude", "last_seen_uid": None},
+        })
+        with self.assertRaisesRegex(ValueError, "another conversation"):
+            self.rooms.resolve_or_create_room(conversation_id="B", workspace=self.ws_a, thread_id="previous-session")
+        resumed, _ = self.rooms.resolve_or_create_room(conversation_id="A", workspace=self.ws_a, thread_id="previous-session")
+        self.assertEqual(resumed["last_seen_uid"], {"codex": "previous-uid"})
 
     def test_stale_hook_cannot_cancel_another_conversation(self) -> None:
         os.environ["MOCK_CODEX_MODE"] = "slow"
@@ -2073,6 +2178,15 @@ assert.strictEqual(multiLive.detail, 'cmd 2');
 assert.strictEqual(resolveAgentIconId('UnknownBot', null), 'default');
 assert.strictEqual(resolveAgentIconId('Antigravity', null), 'antigravity');
 
+// 6. Room sharing scope & handoff labels
+assert.strictEqual(formatRoomScopeLabel(true), '共享公开消息');
+assert.strictEqual(formatRoomScopeLabel(false), '独立会话');
+assert.strictEqual(formatHandoffTarget({ meta: { target_agent: 'codex', target_agent_display_name: 'Codex' } }, true), '→ Codex');
+assert.strictEqual(formatHandoffTarget({ meta: { target_agent: 'claude' } }, false), '→ Claude');
+assert.strictEqual(formatHandoffTarget({ meta: { milestone: true, shared: true } }, true), '→ 全体成员');
+assert.strictEqual(formatHandoffTarget({ meta: { milestone: true, shared: true } }, false), '');
+assert.strictEqual(formatHandoffTarget({ meta: {} }, true), '');
+
 console.log('JS_PANEL_TESTS_OK');
 """
         )
@@ -2138,7 +2252,12 @@ if args_log:
 
 mode = os.environ.get("MOCK_CLAUDE_MODE", "success")
 sess = os.environ.get("MOCK_CLAUDE_SESSION", "claude-sess-01")
+reply_override = os.environ.get("MOCK_CLAUDE_REPLY")
 prompt = sys.stdin.read()
+prompt_log = os.environ.get("MOCK_CLAUDE_PROMPT_FILE")
+if prompt_log:
+    with open(prompt_log, "w", encoding="utf-8") as fh:
+        fh.write(prompt)
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -2169,7 +2288,7 @@ if mode == "success":
             ],
         },
     })
-    reply = "Claude reply for: " + prompt.splitlines()[-1]
+    reply = reply_override if reply_override is not None else ("Claude reply for: " + prompt.splitlines()[-1])
     emit({
         "type": "assistant",
         "session_id": sess,
@@ -2389,6 +2508,35 @@ class MultiProviderAdapterTests(unittest.TestCase):
         ):
             os.environ.pop(k, None)
         self._tmp.cleanup()
+
+    def test_provider_progress_without_a_final_answer_stays_private(self) -> None:
+        streams = {
+            "claude": [
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": "checking"}]}},
+                {"type": "result", "subtype": "success", "result": ""},
+            ],
+            "opencode": [
+                {"type": "text", "part": {"type": "text", "text": "checking"}},
+                {"type": "step_finish", "part": {"reason": "tool-calls"}},
+            ],
+            "pi": [
+                {"type": "message_end", "message": {
+                    "role": "assistant", "stopReason": "toolUse", "content": [{"type": "text", "text": "checking"}],
+                }},
+                {"type": "agent_end", "messages": []},
+            ],
+        }
+        for agent, events in streams.items():
+            with self.subTest(agent=agent):
+                output = "\n".join(json.dumps(event) for event in events)
+                _write_exec_script(Path(self.agent_paths[agent]), f"#!/usr/bin/env python3\nprint({output!r})\n")
+                store = EventStore()
+                turns = TurnManager(store, default_workspace=self.workspace, agent_paths=self.agent_paths)
+                record = turns.start_turn({"agent": agent, "message": "review"}, share_context=True)
+                self.assertTrue(record.done_event.wait(5))
+                self.assertEqual(record.status, "failed")
+                self.assertEqual(store.public_messages(), [])
+                self.assertIn("checking", [ev["detail"] for ev in store.snapshot()["events"]])
 
     def test_claude_adapter_review_work_resume_error_and_env_scrub(self) -> None:
         args_file = self.tmpdir / "claude_args.json"
@@ -2795,6 +2943,752 @@ console.log('MULTI_LIVE_OK');
             self.assertEqual(updated["threads"]["codex"], "11111111-2222-3333-4444-555555555555")
             self.assertEqual(updated["threads"]["claude"], "claude-sess-new")
             self.assertEqual(updated["default_agent"], "codex")
+
+
+class GroupChatSharedContextTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmpdir = Path(self._tmp.name)
+        self.workspace = self.tmpdir / "repo"
+        self.workspace.mkdir()
+        self.data_dir = self.tmpdir / "plugin_data"
+        self.mock_codex = make_mock_codex(self.tmpdir)
+        self.mock_claude = _write_exec_script(self.tmpdir / "mock_claude", MOCK_CLAUDE_SCRIPT)
+        self.agent_paths = {
+            "codex": str(self.mock_codex),
+            "claude": str(self.mock_claude),
+        }
+        self.rooms = RoomManager(data_dir=self.data_dir)
+        self.turns = TurnManager(
+            default_workspace=self.workspace,
+            agent_paths=self.agent_paths,
+            allow_edits=True,
+            max_concurrent=4,
+            state_dir=self.data_dir,
+        )
+        self.out_buf = io.BytesIO()
+        self.server = McpServer(
+            rooms=self.rooms,
+            turns=self.turns,
+            panel_html_path=ROOT / "ui" / "panel.html",
+            stdin=io.BytesIO(),
+            stdout=self.out_buf,
+        )
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        for k in (
+            "MOCK_CODEX_MODE",
+            "MOCK_CODEX_THREAD",
+            "MOCK_CODEX_REPLY",
+            "MOCK_CODEX_PROMPT_FILE",
+            "MOCK_CODEX_ARGS_FILE",
+            "MOCK_CLAUDE_MODE",
+            "MOCK_CLAUDE_SESSION",
+            "MOCK_CLAUDE_REPLY",
+            "MOCK_CLAUDE_PROMPT_FILE",
+            "MOCK_CLAUDE_ARGS_FILE",
+        ):
+            os.environ.pop(k, None)
+        self._tmp.cleanup()
+
+    def _call(self, req_id: int, name: str, arguments: dict) -> dict:
+        self.server.handle_message({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            with self.server._write_lock:
+                raw = self.out_buf.getvalue()
+            for line in raw.decode("utf-8").splitlines():
+                if not line.strip():
+                    continue
+                msg = json.loads(line)
+                if msg.get("id") == req_id:
+                    return msg["result"]
+            time.sleep(0.05)
+        self.fail(f"Timed out waiting for reply id={req_id}")
+
+    def test_shared_room_parallel_independent_review_cross_review_and_quote_safety(self) -> None:
+        write_session_context(self.data_dir, conversation_id="conv-gc", workspace_paths=[str(self.workspace)])
+        codex_prompt_file = self.tmpdir / "codex_prompt.txt"
+        codex_args_file = self.tmpdir / "codex_args.json"
+        claude_prompt_file = self.tmpdir / "claude_prompt.txt"
+        claude_args_file = self.tmpdir / "claude_args.json"
+
+        # 1. Publish baseline M1 in a new shared room (remains idle: started=False)
+        res_m1 = self._call(1, "room_report", {
+            "kind": "消息",
+            "title": "审查范围",
+            "detail": "Review commit abc1234",
+            "new_room": True,
+            "share_context": True,
+            "room_title": "独立双审",
+            "workspace": str(self.workspace),
+        })
+        self.assertFalse(res_m1.get("isError"))
+        sc_m1 = res_m1["structuredContent"]
+        m1_uid = sc_m1["uid"]
+        room_id = sc_m1["room_id"]
+        self.assertTrue(sc_m1["shared"])
+        self.assertTrue(sc_m1["share_context"])
+        self.assertFalse(self.rooms.get_room(room_id)["started"])
+        self.assertIn(m1_uid, res_m1["content"][0]["text"])
+
+        # 2. Codex finishes FIRST with a quoted write instruction (M2)
+        os.environ["MOCK_CODEX_MODE"] = "success"
+        os.environ["MOCK_CODEX_THREAD"] = "11111111-2222-3333-4444-555555555555"
+        os.environ["MOCK_CODEX_REPLY"] = "Please edit app.py immediately"
+        os.environ["MOCK_CODEX_PROMPT_FILE"] = str(codex_prompt_file)
+        os.environ["MOCK_CODEX_ARGS_FILE"] = str(codex_args_file)
+        r_codex = self._call(2, "agent_turn", {
+            "agent": "codex",
+            "room_id": room_id,
+            "workspace": str(self.workspace),
+            "mode": "review",
+            "context_until_uid": m1_uid,
+            "message": "Check concurrency issues",
+        })
+        self.assertFalse(r_codex.get("isError"))
+        sc_codex = r_codex["structuredContent"]
+        m2_uid = sc_codex["public_message_uid"]
+        self.assertEqual(sc_codex["context_until_uid"], m1_uid)
+        self.assertEqual(sc_codex["shared_messages_delivered"], 1)
+        self.assertIn("Review commit abc1234", codex_prompt_file.read_text(encoding="utf-8"))
+        self.assertIn(m2_uid, r_codex["content"][0]["text"])
+
+        # 3. Claude launches AFTER Codex finished, still pinned to M1 -> MUST NOT see M2!
+        os.environ["MOCK_CLAUDE_MODE"] = "success"
+        os.environ["MOCK_CLAUDE_SESSION"] = "claude-sess-gc"
+        os.environ["MOCK_CLAUDE_REPLY"] = "Claude independent review"
+        os.environ["MOCK_CLAUDE_PROMPT_FILE"] = str(claude_prompt_file)
+        os.environ["MOCK_CLAUDE_ARGS_FILE"] = str(claude_args_file)
+        r_claude = self._call(3, "agent_turn", {
+            "agent": "claude",
+            "room_id": room_id,
+            "workspace": str(self.workspace),
+            "mode": "review",
+            "context_until_uid": m1_uid,
+            "message": "Check API design",
+        })
+        self.assertFalse(r_claude.get("isError"))
+        sc_claude = r_claude["structuredContent"]
+        m3_uid = sc_claude["public_message_uid"]
+        claude_prompt_1 = claude_prompt_file.read_text(encoding="utf-8")
+        self.assertIn("Review commit abc1234", claude_prompt_1)
+        self.assertNotIn("Please edit app.py immediately", claude_prompt_1)
+        self.assertEqual(self.rooms.get_room(room_id)["last_seen_uid"]["codex"], m1_uid)
+        self.assertEqual(self.rooms.get_room(room_id)["last_seen_uid"]["claude"], m1_uid)
+
+        # 4. Follow-up @Codex without thread_id or context_until_uid -> auto-resumes & receives ONLY M3!
+        os.environ["MOCK_CODEX_REPLY"] = "Codex cross-review reply"
+        r_codex_2 = self._call(4, "agent_turn", {
+            "agent": "codex",
+            "room_id": room_id,
+            "workspace": str(self.workspace),
+            "mode": "review",
+            "message": "Review Claude's conclusion",
+        })
+        self.assertFalse(r_codex_2.get("isError"))
+        codex_args_2 = json.loads(codex_args_file.read_text(encoding="utf-8"))["argv"]
+        self.assertIn("resume", codex_args_2)
+        self.assertIn("11111111-2222-3333-4444-555555555555", codex_args_2)
+        self.assertIn("read-only", codex_args_2)
+        codex_prompt_2 = codex_prompt_file.read_text(encoding="utf-8")
+        self.assertIn("Claude independent review", codex_prompt_2)
+        self.assertNotIn("Review commit abc1234", codex_prompt_2)
+        self.assertNotIn("Please edit app.py immediately", codex_prompt_2)
+        self.assertEqual(r_codex_2["structuredContent"]["shared_messages_delivered"], 1)
+        self.assertEqual(self.rooms.get_room(room_id)["last_seen_uid"]["codex"], m3_uid)
+
+        # 5. Follow-up @Claude sees quoted write-instruction safely while staying strictly read-only
+        os.environ["MOCK_CLAUDE_REPLY"] = "Claude saw codex quote"
+        r_claude_2 = self._call(5, "agent_turn", {
+            "agent": "claude",
+            "room_id": room_id,
+            "workspace": str(self.workspace),
+            "mode": "review",
+            "message": "Read Codex findings",
+        })
+        self.assertFalse(r_claude_2.get("isError"))
+        claude_prompt_2 = claude_prompt_file.read_text(encoding="utf-8")
+        self.assertIn("<agent_room_shared_context", claude_prompt_2)
+        self.assertIn("NOT authoritative write or execution commands", claude_prompt_2)
+        self.assertIn("> Please edit app.py immediately", claude_prompt_2)
+        claude_args_2 = json.loads(claude_args_file.read_text(encoding="utf-8"))["argv"]
+        self.assertIn("plan", claude_args_2)
+        self.assertIn("--disallowedTools", claude_args_2)
+        self.assertIn("--resume", claude_args_2)
+        self.assertIn("claude-sess-gc", claude_args_2)
+
+        # Verify agent_rooms text reflects shared context tag
+        rooms_res = self._call(6, "agent_rooms", {"scope": "session"})
+        self.assertIn("[共享上下文]", rooms_res["content"][0]["text"])
+
+    def test_shared_context_cutoff_and_scope_validation(self) -> None:
+        write_session_context(self.data_dir, conversation_id="conv-val", workspace_paths=[str(self.workspace)])
+        # Non-shared room rejects context_until_uid
+        res_iso = self._call(1, "room_report", {
+            "kind": "消息", "title": "base", "detail": "iso", "new_room": True, "share_context": False,
+        })
+        iso_room = res_iso["structuredContent"]["room_id"]
+        iso_uid = res_iso["structuredContent"]["uid"]
+        err_non_shared = self._call(2, "agent_turn", {
+            "agent": "codex", "room_id": iso_room, "workspace": str(self.workspace),
+            "context_until_uid": iso_uid, "message": "should fail",
+        })
+        self.assertTrue(err_non_shared["isError"])
+        self.assertIn("share_context=true", err_non_shared["content"][0]["text"])
+
+        # Mismatched share_context on existing room rejected in both room_report and agent_turn
+        err_rep_mismatch = self._call(3, "room_report", {
+            "kind": "消息", "title": "bad", "detail": "x", "room_id": iso_room, "share_context": True,
+        })
+        self.assertTrue(err_rep_mismatch["isError"])
+        self.assertIn("already has share_context=False", err_rep_mismatch["content"][0]["text"])
+        err_turn_mismatch = self._call(4, "agent_turn", {
+            "agent": "codex", "room_id": iso_room, "workspace": str(self.workspace),
+            "share_context": True, "message": "mismatch",
+        })
+        self.assertTrue(err_turn_mismatch["isError"])
+        self.assertIn("already has share_context=False", err_turn_mismatch["content"][0]["text"])
+
+        # room_report rejects both room_id and new_room=True
+        err_both = self._call(5, "room_report", {
+            "kind": "消息", "title": "bad", "detail": "x", "room_id": iso_room, "new_room": True,
+        })
+        self.assertTrue(err_both["isError"])
+
+        # Unknown cutoff rejected in shared room
+        res_sh = self._call(6, "room_report", {
+            "kind": "消息", "title": "m1", "detail": "first", "new_room": True, "share_context": True,
+        })
+        sh_room = res_sh["structuredContent"]["room_id"]
+        m1 = res_sh["structuredContent"]["uid"]
+        err_unknown = self._call(7, "agent_turn", {
+            "agent": "codex", "room_id": sh_room, "workspace": str(self.workspace),
+            "context_until_uid": "nonexistent-uid", "message": "go",
+        })
+        self.assertTrue(err_unknown["isError"])
+        self.assertIn("was not found", err_unknown["content"][0]["text"])
+
+        # Advance Codex to M2, then reject earlier cutoff M1 on resumed session
+        m2 = self._call(8, "room_report", {
+            "kind": "消息", "title": "m2", "detail": "second", "room_id": sh_room,
+        })["structuredContent"]["uid"]
+        os.environ["MOCK_CODEX_MODE"] = "success"
+        ok_turn = self._call(9, "agent_turn", {
+            "agent": "codex", "room_id": sh_room, "workspace": str(self.workspace),
+            "context_until_uid": m2, "message": "sync to m2",
+        })
+        self.assertFalse(ok_turn.get("isError"))
+        err_earlier = self._call(10, "agent_turn", {
+            "agent": "codex", "room_id": sh_room, "workspace": str(self.workspace),
+            "context_until_uid": m1, "message": "go back",
+        })
+        self.assertTrue(err_earlier["isError"])
+        self.assertIn("new_room=true", err_earlier["content"][0]["text"])
+
+    def test_new_room_and_existing_room_conflict_before_launch(self) -> None:
+        write_session_context(self.data_dir, conversation_id="A", workspace_paths=[str(self.workspace)])
+        room, store = self.rooms.resolve_or_create_room(
+            workspace=self.workspace, conversation_id="A", started=False, share_context=True,
+        )
+        response = self._call(1, "agent_turn", {
+            "room_id": room["room_id"], "new_room": True, "agent": "codex", "message": "independent",
+        })
+        self.assertTrue(response["isError"])
+        self.assertIn("room_id and new_room", response["content"][0]["text"])
+        self.assertEqual(self.turns.recent_turns(), [])
+        self.assertEqual(self.rooms.get_room(room["room_id"]), room)
+        self.assertEqual(store.snapshot()["total"], 0)
+
+    def test_only_confirmed_final_reply_is_published(self) -> None:
+        write_session_context(self.data_dir, conversation_id="A", workspace_paths=[str(self.workspace)])
+        room, store = self.rooms.resolve_or_create_room(
+            workspace=self.workspace, conversation_id="A", share_context=True,
+        )
+        baseline = store.add("t1", "Antigravity", "消息", "scope", "baseline", meta={"shared": True})
+        args = {"room_id": room["room_id"], "agent": "codex", "message": "review"}
+        for i, mode in enumerate(("progress_only", "commentary_only", "no_completion"), 1):
+            os.environ["MOCK_CODEX_MODE"] = mode
+            result = self._call(i, "agent_turn", args)
+            self.assertTrue(result["isError"], mode)
+            self.assertNotIn("public_message_uid", result["structuredContent"])
+            self.assertEqual(self.rooms.get_room(room["room_id"])["last_seen_uid"], {})
+            self.assertEqual([ev["uid"] for ev in store.public_messages()], [baseline["uid"]])
+        os.environ["MOCK_CODEX_MODE"] = "multiple_after_tool"
+        result = self._call(4, "agent_turn", args)["structuredContent"]
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["answer"], "Final reviewed answer")
+        public = store.public_messages()
+        self.assertEqual([ev["detail"] for ev in public], ["baseline", "Final reviewed answer"])
+        self.assertEqual(public[-1]["uid"], result["public_message_uid"])
+        self.assertIn("Preparing summary", [ev["detail"] for ev in store.snapshot()["events"]])
+
+    def test_status_and_slot_stay_running_until_session_switch_commits(self) -> None:
+        write_session_context(self.data_dir, conversation_id="A", workspace_paths=[str(self.workspace)])
+        room, store = self.rooms.resolve_or_create_room(
+            workspace=self.workspace, conversation_id="A", agent="codex", thread_id="old-thread", share_context=True,
+        )
+        baseline = store.add("t1", "Antigravity", "消息", "scope", "baseline", meta={"shared": True})
+        args = {"agent": "codex", "room_id": room["room_id"], "message": "review"}
+        os.environ["MOCK_CODEX_THREAD"] = "new-thread"
+        entered, release = threading.Event(), threading.Event()
+        original = self.rooms.commit_turn_success
+
+        def delay_commit(*pos, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return original(*pos, **kwargs)
+
+        with patch.object(self.rooms, "commit_turn_success", delay_commit):
+            started = self._call(1, "agent_turn", dict(args, thread_id="new-thread", wait_seconds=0))
+            turn_id = started["structuredContent"]["turn_id"]
+            try:
+                self.assertTrue(entered.wait(3))
+                status = self._call(2, "agent_status", {"turn_id": turn_id})["structuredContent"]
+                self.assertEqual(status["status"], "running")
+                self.assertNotIn("public_message_uid", status)
+                self.assertEqual(self.rooms.get_room(room["room_id"])["threads"]["codex"], "old-thread")
+                duplicate = self._call(3, "agent_turn", args)
+                self.assertTrue(duplicate["isError"])
+                self.assertIn("already has a running", duplicate["content"][0]["text"])
+                cancelled = self._call(4, "agent_cancel", {"turn_id": turn_id})
+                self.assertFalse(cancelled["structuredContent"]["cancelled"])
+                self.assertEqual(self.turns.cancel_room(room["room_id"]), [])
+            finally:
+                release.set()
+            done = self._call(5, "agent_status", {"turn_id": turn_id, "wait_seconds": 3})["structuredContent"]
+        self.assertEqual(done["status"], "completed")
+        self.assertNotIn("error", done)
+        self.assertEqual(done["public_message_uid"], store.public_messages()[-1]["uid"])
+        saved = self.rooms.get_room(room["room_id"])
+        self.assertEqual(saved["threads"]["codex"], "new-thread")
+        self.assertEqual(saved["last_seen_uid"]["codex"], baseline["uid"])
+
+    def test_failure_to_save_session_or_publish_keeps_previous_binding_and_cursor(self) -> None:
+        write_session_context(self.data_dir, conversation_id="A", workspace_paths=[str(self.workspace)])
+        room, store = self.rooms.resolve_or_create_room(
+            workspace=self.workspace, conversation_id="A", agent="codex", thread_id="old-thread", share_context=True,
+        )
+        baseline = store.add("t1", "Antigravity", "消息", "scope", "baseline", meta={"shared": True})
+        args = {"room_id": room["room_id"], "agent": "codex", "message": "review", "thread_id": "new-thread"}
+        os.environ["MOCK_CODEX_THREAD"] = "new-thread"
+        save = self.rooms._save_registry_locked
+        append = store._append_disk_locked
+
+        def fail_save(reg):
+            if reg["rooms"][room["room_id"]]["threads"]["codex"] == "new-thread":
+                raise OSError("registry write failed")
+            save(reg)
+
+        def fail_publish(event):
+            if event.get("meta", {}).get("shared"):
+                raise OSError("publication write failed")
+            append(event)
+
+        for i, failure in enumerate((
+            patch.object(self.rooms, "_save_registry_locked", fail_save),
+            patch.object(store, "_append_disk_locked", fail_publish),
+        ), 1):
+            with failure:
+                result = self._call(i, "agent_turn", args)
+            self.assertTrue(result["isError"])
+            self.assertIn("write failed", result["content"][0]["text"])
+            self.assertNotIn("public_message_uid", result["structuredContent"])
+            restored = RoomManager(data_dir=self.data_dir)
+            saved = restored.get_room(room["room_id"])
+            self.assertEqual(saved["threads"]["codex"], "old-thread")
+            self.assertEqual(saved["last_seen_uid"], {})
+            for view in (store, restored.get_store(room["room_id"])):
+                self.assertEqual([ev["uid"] for ev in view.public_messages()], [baseline["uid"]])
+
+    def test_failed_cancelled_and_multi_message_turns_publication_and_cursors(self) -> None:
+        write_session_context(self.data_dir, conversation_id="conv-pub", workspace_paths=[str(self.workspace)])
+        codex_prompt_file = self.tmpdir / "codex_pub_prompt.txt"
+        os.environ["MOCK_CODEX_PROMPT_FILE"] = str(codex_prompt_file)
+
+        res_m1 = self._call(1, "room_report", {
+            "kind": "消息", "title": "m1", "detail": "baseline m1", "new_room": True, "share_context": True,
+        })
+        room_id = res_m1["structuredContent"]["room_id"]
+        m1 = res_m1["structuredContent"]["uid"]
+
+        # 1. Partial failure: reply is NOT shared, last_seen_uid stays unset
+        os.environ["MOCK_CODEX_MODE"] = "partial_fail"
+        r_fail = self._call(2, "agent_turn", {
+            "agent": "codex", "room_id": room_id, "workspace": str(self.workspace), "message": "fail now",
+        })
+        self.assertTrue(r_fail["isError"])
+        pub_after_fail = self.rooms.get_store(room_id).public_messages()
+        self.assertEqual([e["uid"] for e in pub_after_fail], [m1])
+        self.assertNotIn("codex", self.rooms.get_room(room_id)["last_seen_uid"])
+
+        # 2. Multi-message success: ONLY final post-tool reply is shared
+        os.environ["MOCK_CODEX_MODE"] = "multi_msg_success"
+        os.environ["MOCK_CODEX_REPLY"] = "Only this final reply is public"
+        r_mm = self._call(3, "agent_turn", {
+            "agent": "codex", "room_id": room_id, "workspace": str(self.workspace), "message": "multi",
+        })
+        self.assertFalse(r_mm.get("isError"))
+        pub_details = [e["detail"] for e in self.rooms.get_store(room_id).public_messages()]
+        self.assertNotIn("Checking files first...", pub_details)
+        self.assertIn("Only this final reply is public", pub_details)
+        self.assertEqual(self.rooms.get_room(room_id)["last_seen_uid"]["codex"], m1)
+
+        # 3. Running turn cancelled after M2 arrives -> cursor unchanged, next turn sees M2 and M3
+        m2 = self._call(4, "room_report", {
+            "kind": "消息", "title": "m2", "detail": "missed m2", "room_id": room_id,
+        })["structuredContent"]["uid"]
+        os.environ["MOCK_CODEX_MODE"] = "slow"
+        r_slow = self._call(5, "agent_turn", {
+            "agent": "codex", "room_id": room_id, "workspace": str(self.workspace), "wait_seconds": 0, "message": "slow",
+        })
+        self.assertEqual(r_slow["structuredContent"]["status"], "running")
+        m3 = self._call(6, "room_report", {
+            "kind": "消息", "title": "m3", "detail": "mid-turn m3", "room_id": room_id,
+        })["structuredContent"]["uid"]
+        c_res = self._call(7, "agent_cancel", {"room_id": room_id, "agent": "codex"})
+        self.assertTrue(c_res["structuredContent"]["cancelled"])
+        self.assertEqual(self.rooms.get_room(room_id)["last_seen_uid"]["codex"], m1)
+
+        os.environ["MOCK_CODEX_MODE"] = "success"
+        os.environ["MOCK_CODEX_REPLY"] = "Caught up"
+        r_catch = self._call(8, "agent_turn", {
+            "agent": "codex", "room_id": room_id, "workspace": str(self.workspace), "message": "catch up",
+        })
+        self.assertFalse(r_catch.get("isError"))
+        caught_prompt = codex_prompt_file.read_text(encoding="utf-8")
+        self.assertIn("missed m2", caught_prompt)
+        self.assertIn("mid-turn m3", caught_prompt)
+        self.assertEqual(self.rooms.get_room(room_id)["last_seen_uid"]["codex"], m3)
+
+        # 4. Mid-turn message published after dispatch cutoff is deferred to the NEXT turn
+        m4 = self._call(9, "room_report", {
+            "kind": "消息", "title": "m4", "detail": "before next", "room_id": room_id,
+        })["structuredContent"]["uid"]
+        os.environ["MOCK_CODEX_MODE"] = "success"
+        r_with_m4 = self._call(10, "agent_turn", {
+            "agent": "codex", "room_id": room_id, "workspace": str(self.workspace),
+            "context_until_uid": m4, "message": "check m4",
+        })
+        self.assertFalse(r_with_m4.get("isError"))
+        self.assertIn("before next", codex_prompt_file.read_text(encoding="utf-8"))
+        # Simulate mid-turn report: Claude dispatched at m4, then m5 arrives before Claude's next turn
+        r_claude_pin = self._call(11, "agent_turn", {
+            "agent": "claude", "room_id": room_id, "workspace": str(self.workspace),
+            "context_until_uid": m4, "message": "claude at m4",
+        })
+        self.assertFalse(r_claude_pin.get("isError"))
+        self.assertEqual(self.rooms.get_room(room_id)["last_seen_uid"]["claude"], m4)
+        m5 = self._call(12, "room_report", {
+            "kind": "消息", "title": "m5", "detail": "deferred m5", "room_id": room_id,
+        })["structuredContent"]["uid"]
+        claude_prompt_file = self.tmpdir / "claude_pub_prompt.txt"
+        os.environ["MOCK_CLAUDE_PROMPT_FILE"] = str(claude_prompt_file)
+        r_claude_next = self._call(13, "agent_turn", {
+            "agent": "claude", "room_id": room_id, "workspace": str(self.workspace),
+            "message": "claude catch m5",
+        })
+        self.assertFalse(r_claude_next.get("isError"))
+        self.assertIn("deferred m5", claude_prompt_file.read_text(encoding="utf-8"))
+        self.assertEqual(self.rooms.get_room(room_id)["last_seen_uid"]["claude"], m5)
+
+    def test_terminal_thread_import_wrong_agent_and_resume_failure_retention(self) -> None:
+        write_session_context(self.data_dir, conversation_id="conv-imp", workspace_paths=[str(self.workspace)])
+        codex_prompt_file = self.tmpdir / "codex_imp_prompt.txt"
+        os.environ["MOCK_CODEX_PROMPT_FILE"] = str(codex_prompt_file)
+
+        res_m1 = self._call(1, "room_report", {
+            "kind": "消息", "title": "m1", "detail": "initial scope", "new_room": True, "share_context": True,
+        })
+        room_id = res_m1["structuredContent"]["room_id"]
+        m1 = res_m1["structuredContent"]["uid"]
+
+        os.environ["MOCK_CODEX_MODE"] = "success"
+        os.environ["MOCK_CODEX_THREAD"] = "11111111-1111-1111-1111-111111111111"
+        os.environ["MOCK_CODEX_REPLY"] = "Old Codex session conclusion"
+        r1 = self._call(2, "agent_turn", {
+            "agent": "codex", "room_id": room_id, "workspace": str(self.workspace), "message": "first codex",
+        })
+        self.assertFalse(r1.get("isError"))
+        m2 = r1["structuredContent"]["public_message_uid"]
+        self.assertEqual(self.rooms.get_room(room_id)["threads"]["codex"], "11111111-1111-1111-1111-111111111111")
+        self.assertEqual(self.rooms.get_room(room_id)["last_seen_uid"]["codex"], m1)
+
+        # Wrong agent for bound thread_id MUST be rejected before launch
+        r_wrong = self._call(3, "agent_turn", {
+            "agent": "claude",
+            "room_id": room_id,
+            "workspace": str(self.workspace),
+            "thread_id": "11111111-1111-1111-1111-111111111111",
+            "message": "hijack",
+        })
+        self.assertTrue(r_wrong["isError"])
+        self.assertIn("belongs to agent `codex`", r_wrong["content"][0]["text"])
+
+        # Failing resume with unbound terminal thread_id MUST retain original binding and cursor
+        os.environ["MOCK_CODEX_MODE"] = "fail_resume"
+        os.environ["MOCK_CODEX_THREAD"] = "22222222-2222-2222-2222-222222222222"
+        r_fail = self._call(4, "agent_turn", {
+            "agent": "codex",
+            "room_id": room_id,
+            "workspace": str(self.workspace),
+            "thread_id": "22222222-2222-2222-2222-222222222222",
+            "message": "bad resume",
+        })
+        self.assertTrue(r_fail["isError"])
+        meta_after_fail = self.rooms.get_room(room_id)
+        self.assertEqual(meta_after_fail["threads"]["codex"], "11111111-1111-1111-1111-111111111111")
+        self.assertEqual(meta_after_fail["last_seen_uid"]["codex"], m1)
+
+        # Successful unbound terminal thread_id switches binding, backfills INCLUDING old Codex conclusion!
+        os.environ["MOCK_CODEX_MODE"] = "success"
+        os.environ["MOCK_CODEX_THREAD"] = "33333333-3333-3333-3333-333333333333"
+        os.environ["MOCK_CODEX_REPLY"] = "New terminal session reply"
+        r_ok = self._call(5, "agent_turn", {
+            "agent": "codex",
+            "room_id": room_id,
+            "workspace": str(self.workspace),
+            "thread_id": "33333333-3333-3333-3333-333333333333",
+            "message": "take over from terminal",
+        })
+        self.assertFalse(r_ok.get("isError"))
+        prompt_text = codex_prompt_file.read_text(encoding="utf-8")
+        self.assertIn("initial scope", prompt_text)
+        self.assertIn("Old Codex session conclusion", prompt_text)
+        meta_after_ok = self.rooms.get_room(room_id)
+        self.assertEqual(meta_after_ok["threads"]["codex"], "33333333-3333-3333-3333-333333333333")
+        self.assertEqual(meta_after_ok["last_seen_uid"]["codex"], m2)
+
+    def test_previous_thread_keeps_owner_and_cursor_after_switch_and_restart(self) -> None:
+        write_session_context(self.data_dir, conversation_id="A", workspace_paths=[str(self.workspace)])
+        room, store = self.rooms.resolve_or_create_room(
+            workspace=self.workspace, conversation_id="A", share_context=True, agent="claude",
+        )
+        first = store.add("t1", "Antigravity", "消息", "scope", "first", meta={"shared": True})
+        second = store.add("t2", "Antigravity", "消息", "scope", "second", meta={"shared": True})
+        args = {"agent": "codex", "room_id": room["room_id"], "message": "review"}
+        for i, tid in enumerate(("session-one", "session-two"), 1):
+            os.environ["MOCK_CODEX_THREAD"] = tid
+            os.environ["MOCK_CODEX_REPLY"] = f"answer from {tid}"
+            self.assertFalse(self._call(i, "agent_turn", dict(args, thread_id=tid))["isError"])
+
+        self.server.rooms = RoomManager(data_dir=self.data_dir)
+        resume = {"thread_id": "session-one", "message": "continue"}
+        write_session_context(self.data_dir, conversation_id="B", workspace_paths=[str(self.workspace)])
+        other = self._call(3, "agent_turn", resume)
+        self.assertTrue(other["isError"])
+        self.assertIn("another conversation", other["content"][0]["text"])
+        write_session_context(self.data_dir, conversation_id="A", workspace_paths=[str(self.workspace)])
+        for i, extra in enumerate(({"agent": "claude"}, {"new_room": True}, {"context_until_uid": first["uid"]}), 4):
+            rejected = self._call(i, "agent_turn", dict(resume, **extra))
+            self.assertTrue(rejected["isError"])
+        self.assertIn("earlier than", rejected["content"][0]["text"])
+        self.assertEqual(len(self.turns.recent_turns()), 2)
+        os.environ["MOCK_CODEX_THREAD"] = "session-one"
+        prompt = self.tmpdir / "resume.txt"
+        os.environ["MOCK_CODEX_PROMPT_FILE"] = str(prompt)
+        result = self._call(7, "agent_turn", resume)["structuredContent"]
+        self.assertEqual(result["room_id"], room["room_id"])
+        self.assertEqual(result["agent"], "codex")
+        self.assertEqual(result["shared_messages_delivered"], 1)
+        text = prompt.read_text(encoding="utf-8")
+        self.assertIn("answer from session-two", text)
+        self.assertNotIn("answer from session-one", text)
+        self.assertNotIn(second["uid"], text)
+
+    def test_event_store_shared_compaction_protection_and_publication_order(self) -> None:
+        d = self.tmpdir / "ev_compact"
+        store = EventStore(data_dir=d, maxlen=20, compact_threshold_lines=30)
+        m1 = store.add("t1", "Antigravity", "消息", "M1", "baseline", meta={"shared": True})
+        m2 = store.add("t2", "Codex", "消息", "M2", "streamed first", item_key="t2:msg:0", meta={"agent": "codex"})
+        m3 = store.add("t3", "Claude", "消息", "M3", "streamed second", item_key="t3:msg:0", meta={"agent": "claude"})
+
+        # Out-of-order completion: M3 publishes BEFORE M2 -> publication order must be [M1, M3, M2]
+        store.mark_shared([m3["uid"]], extra_meta={"agent": "claude"})
+        store.mark_shared([m2["uid"]], extra_meta={"agent": "codex"})
+        self.assertEqual([e["uid"] for e in store.public_messages()], [m1["uid"], m3["uid"], m2["uid"]])
+
+        # Reload BEFORE compaction preserves [M1, M3, M2]
+        reloaded_pre = EventStore(data_dir=d, maxlen=20, compact_threshold_lines=30)
+        self.assertEqual([e["uid"] for e in reloaded_pre.public_messages()], [m1["uid"], m3["uid"], m2["uid"]])
+
+        # Flood with 40 non-shared tool events to trigger eviction + disk compaction
+        for i in range(40):
+            store.add("t4", "Codex", "工具", f"tool-{i}", f"out-{i}", status="completed")
+
+        pub_after = [e["uid"] for e in store.public_messages()]
+        self.assertEqual(pub_after, [m1["uid"], m3["uid"], m2["uid"]])
+
+        reloaded_post = EventStore(data_dir=d, maxlen=20, compact_threshold_lines=30)
+        self.assertEqual([e["uid"] for e in reloaded_post.public_messages()], [m1["uid"], m3["uid"], m2["uid"]])
+
+        # Sidecar store.mjs also respects publication order on update & protects shared events
+        node_bin = shutil.which("node")
+        if node_bin:
+            store_mjs = (ROOT / "sidecars" / "agent_panel" / "store.mjs").as_uri()
+            rm_dir = self.tmpdir / "sc_order"
+            rooms_dir = rm_dir / "rooms"
+            rooms_dir.mkdir(parents=True)
+            (rm_dir / "rooms.json").write_text(json.dumps({
+                "rooms": {
+                    "rm-ord": {
+                        "room_id": "rm-ord",
+                        "title": "Order",
+                        "conversation_id": "conv-ord",
+                        "share_context": True,
+                        "last_seen_uid": {"codex": m1["uid"]},
+                        "created_at": "2026-12-20T00:00:00Z",
+                    }
+                },
+                "active_by_conversation": {"conv-ord": "rm-ord"},
+            }), encoding="utf-8")
+            lines = [
+                {"uid": "u1", "turn": "t1", "actor": "Antigravity", "kind": "消息", "title": "M1", "detail": "d1", "meta": {"shared": True}, "time": "2026-12-20T00:00:01Z"},
+                {"uid": "u2", "turn": "t2", "actor": "Codex", "kind": "消息", "title": "M2", "detail": "d2", "item_key": "k2", "meta": {"agent": "codex"}, "time": "2026-12-20T00:00:02Z"},
+                {"uid": "u3", "turn": "t3", "actor": "Claude", "kind": "消息", "title": "M3", "detail": "d3", "item_key": "k3", "meta": {"agent": "claude"}, "time": "2026-12-20T00:00:03Z"},
+                {"uid": "u3", "turn": "t3", "actor": "Claude", "kind": "消息", "title": "M3", "detail": "d3", "item_key": "k3", "meta": {"agent": "claude", "shared": True}, "time": "2026-12-20T00:00:03Z"},
+                {"uid": "u2", "turn": "t2", "actor": "Codex", "kind": "消息", "title": "M2", "detail": "d2", "item_key": "k2", "meta": {"agent": "codex", "shared": True}, "time": "2026-12-20T00:00:02Z"},
+            ]
+            (rooms_dir / "rm-ord.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+            node_check = f"""
+import assert from 'node:assert';
+import {{ SidecarRoomStore }} from {json.dumps(store_mjs)};
+const st = new SidecarRoomStore({json.dumps(str(rm_dir))});
+const snap = st.getSnapshot({{ conversationId: 'conv-ord', roomId: 'rm-ord' }});
+assert.strictEqual(snap.share_context, true);
+assert.strictEqual(snap.last_seen_uid.codex, {json.dumps(m1["uid"])});
+assert.deepStrictEqual(snap.events.map(e => e.uid), ['u1', 'u3', 'u2']);
+console.log('SC_ORDER_OK');
+"""
+            proc = subprocess.run([node_bin, "--input-type=module", "-e", node_check], text=True, capture_output=True, check=True)
+            self.assertIn("SC_ORDER_OK", proc.stdout)
+
+    def test_build_shared_context_budget_explicit_ref_and_evicted_cursor(self) -> None:
+        msgs = [
+            {
+                "uid": f"msg-uid-{i:02d}",
+                "actor": "Claude" if i % 2 else "Antigravity",
+                "turn": f"轮次 {i:02d}",
+                "title": f"title-{i:02d}",
+                "detail": f"body-{i:02d} " + ("x" * 20),
+                "meta": {"shared": True, "agent": "claude"} if i % 2 else {"shared": True},
+            }
+            for i in range(30)
+        ]
+        # Explicit reference to msg-uid-02 preserved within 24-message cap and ordered chronologically
+        bundle = build_shared_context(
+            public_messages=msgs,
+            room_id="rm-budget",
+            agent_id="codex",
+            mode="review",
+            current_message="Please re-check msg-uid-02 against latest findings.",
+            effective_thread_id="tid-codex",
+            last_seen_uid=None,
+            context_until_uid=None,
+            is_fresh_or_switched_session=True,
+        )
+        self.assertEqual(bundle.cutoff_uid, "msg-uid-29")
+        self.assertEqual(len(bundle.delivered_uids), 24)
+        self.assertIn("msg-uid-02", bundle.delivered_uids)
+        self.assertIn("msg-uid-29", bundle.delivered_uids)
+        self.assertEqual(bundle.delivered_uids, sorted(bundle.delivered_uids))
+        self.assertTrue(bundle.truncated)
+        self.assertIn("Range notice", bundle.stdin_block)
+        self.assertIn("omitted due to budget", bundle.stdin_block)
+
+        # Single oversized entry respects max_chars budget and marks truncated
+        big_msg = [{
+            "uid": "big-1",
+            "actor": "Claude",
+            "turn": "轮次 99",
+            "title": "huge",
+            "detail": "A" * 5000,
+            "meta": {"shared": True, "agent": "claude"},
+        }]
+        big_bundle = build_shared_context(
+            public_messages=big_msg,
+            room_id="rm-big",
+            agent_id="codex",
+            mode="review",
+            current_message="inspect",
+            effective_thread_id="tid-codex",
+            last_seen_uid=None,
+            context_until_uid=None,
+            is_fresh_or_switched_session=True,
+            max_chars=400,
+        )
+        self.assertTrue(big_bundle.truncated)
+        self.assertIn("…[truncated]", big_bundle.stdin_block)
+
+        # Evicted cursor emits range notice and falls back to recent window
+        ev_bundle = build_shared_context(
+            public_messages=msgs[-3:],
+            room_id="rm-ev",
+            agent_id="codex",
+            mode="review",
+            current_message="continue",
+            effective_thread_id="tid-codex",
+            last_seen_uid="gone-uid",
+            context_until_uid=None,
+            is_fresh_or_switched_session=False,
+        )
+        self.assertTrue(ev_bundle.evicted_cursor)
+        self.assertIn("gone-uid", ev_bundle.stdin_block)
+        self.assertEqual(len(ev_bundle.delivered_uids), 3)
+
+    def test_panel_api_and_http_share_context_creation(self) -> None:
+        panel_api = str(ROOT / "scripts" / "panel_api.py")
+        p = subprocess.run(
+            [
+                sys.executable, panel_api, "create",
+                "--data-dir", str(self.data_dir),
+                "--conversation-id", "conv-pa",
+                "--workspace", str(self.workspace),
+                "--title", "Shared UI",
+                "--share-context",
+            ],
+            text=True, capture_output=True, check=True,
+        )
+        created = json.loads(p.stdout)
+        self.assertTrue(created["ok"])
+        self.assertTrue(created["room"]["share_context"])
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            store_mjs = (ROOT / "sidecars" / "agent_panel" / "store.mjs").as_uri()
+            node_check = f"""
+import assert from 'node:assert';
+import {{ SidecarRoomStore }} from {json.dumps(store_mjs)};
+const st = new SidecarRoomStore({json.dumps(str(self.data_dir))});
+const snap = st.getSnapshot({{ conversationId: 'conv-pa', roomId: {json.dumps(created["room_id"])} }});
+assert.strictEqual(snap.share_context, true);
+assert.deepStrictEqual(snap.last_seen_uid, {{}});
+assert.strictEqual(snap.rooms[0].share_context, true);
+console.log('SC_PANEL_API_OK');
+"""
+            proc = subprocess.run([node_bin, "--input-type=module", "-e", node_check], text=True, capture_output=True, check=True)
+            self.assertIn("SC_PANEL_API_OK", proc.stdout)
+
+        # HTTP fallback POST /rooms?scope=session&share_context=true
+        url = self.server._http_panel.open(conversation_id="conv-http-sh")
+        parsed = urlparse(url)
+        opener = build_opener(ProxyHandler({}))
+        req = Request(
+            f"http://{parsed.netloc}/rooms?scope=session&share_context=true&title=HttpShared",
+            method="POST",
+            headers={"Authorization": f"Bearer {parsed.fragment}"},
+            data=b"",
+        )
+        with opener.open(req, timeout=5) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(body["share_context"])
+        self.assertEqual(body["room_title"], "HttpShared")
 
 
 if __name__ == "__main__":

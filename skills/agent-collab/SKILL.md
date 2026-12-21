@@ -25,7 +25,7 @@ Coordinate with local Coding Agent CLIs (**Codex**, **Claude Code**, **OpenCode*
   - **Pi**: Tool allowlist (`--tools read,grep,find,ls` in review; full default toolset in work, not an OS path sandbox).
 - Always determine the active project directory and pass it explicitly as `workspace` in `agent_turn` (unless the user specifies another repo).
 - **Default 1 Room per Conversation**: Subsequent `agent_turn` calls in the same conversation automatically reuse the conversation's active Room, storing each agent's session under `threads[agent]`.
-- **Single-Room Multi-Bot Group Chat**: Different agents (e.g. `agent="codex"` and `agent="claude"`) can run `mode="review"` **concurrently inside the same Room** (`room_id`), with distinct brand avatars and independent resumable threads.
+- **Single-Room Multi-Bot Group Chat & Shared Context**: Different agents (e.g. `agent="codex"` and `agent="claude"`) can run `mode="review"` **concurrently inside the same Room** (`room_id`), with distinct brand avatars and independent resumable threads. Each agent's bound session in a room is resumed automatically unless a different `thread_id` is passed. By default rooms are isolated (`share_context=false`); create a room with `share_context=true` (via `room_report`, `agent_turn`, or the Sidecar `+` menu) to incrementally share public messages (`room_report` `kind="消息"` and completed agents' final replies) as quoted reference context (up to 24 messages / 12,000 chars).
 - **Multiple / Parallel Rooms**: When the user asks to open an extra room or separate topics (e.g. security audit + performance audit), pass `new_room=true` and a short `room_title` (e.g. `"安全审查"`, `"性能审查"`).
 - **4-Tier Concurrency Locks**:
   1. Same `(room_id, agent)` is strictly exclusive.
@@ -34,15 +34,19 @@ Coordinate with local Coding Agent CLIs (**Codex**, **Claude Code**, **OpenCode*
   4. Global concurrent turn ceiling defaults to `3` (configurable up to `8` via `AGENT_ROOM_MAX_CONCURRENT`).
 - Preserve `room_id`, `agent`, `thread_id`, `turn_id`, and `resume_command` across follow-ups.
 
-## Workflow 1: Multi-Agent Dual Review (e.g. Codex + Claude in One Room)
+## Workflow 1: Multi-Agent Dual Review & Cross-Review (Shared Room)
 
 1. **Discover Available Agents (optional)**:
    - Call `agent_providers({})` to confirm installed CLIs (e.g. `codex`, `claude`, `opencode`, `pi`).
-2. **Launch Parallel Read-Only Reviews in the Same Room**:
-   - First agent: `agent_turn(agent="codex", workspace=..., mode="review", wait_seconds=0, message="Review concurrency & edge cases...")` → capture `room_id`, `turn_id_1`.
-   - Second agent (same `room_id`!): `agent_turn(agent="claude", room_id=room_id, workspace=..., mode="review", wait_seconds=0, message="Review architecture, API ergonomics & UX...")` → capture `turn_id_2`.
-3. **Wait & Synthesize**:
-   - Wait for each turn via `agent_status(turn_id=..., wait_seconds=60)` (or `agent_status(room_id=..., agent=..., wait_seconds=60)`).
+2. **Publish Baseline (`M1`) in a Shared Room**:
+   - Call `room_report(kind="消息", title="审查范围", detail="...", new_room=true, share_context=true, room_title="代码审查", workspace=...)` → capture `room_id` and returned `uid` (`M1`).
+3. **Launch Parallel Independent Read-Only Reviews at `M1`**:
+   - First agent: `agent_turn(agent="codex", room_id=room_id, context_until_uid=M1, workspace=..., mode="review", wait_seconds=0, message="Review concurrency & edge cases...")` → capture `turn_id_1`.
+   - Second agent: `agent_turn(agent="claude", room_id=room_id, context_until_uid=M1, workspace=..., mode="review", wait_seconds=0, message="Review architecture, API ergonomics & UX...")` → capture `turn_id_2`.
+   - Even if one finishes early, the other still reads only up to `M1`.
+4. **Wait, Cross-Review & Synthesize**:
+   - Wait for each turn via `agent_status(turn_id=..., wait_seconds=60)`.
+   - To have Codex cross-review Claude's findings (`M3`), simply call `agent_turn(agent="codex", room_id=room_id, workspace=..., mode="review", message="复核 Claude 的结论...")` — the server auto-resumes Codex's bound session and injects `M3` (skipping Codex's own `M2` and already-seen `M1`).
    - Cross-check every finding from both agents against the real codebase, reconcile disagreements, and present a unified report to the user.
 
 ## Workflow 2: Bidirectional Review & Implementation

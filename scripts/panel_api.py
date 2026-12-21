@@ -74,6 +74,7 @@ def main() -> None:
     parser.add_argument("--agent", help="Optional target agent ID for targeted cancellation")
     parser.add_argument("--workspace", help="Workspace path or file:// URI")
     parser.add_argument("--title", help="Optional room title")
+    parser.add_argument("--share-context", action="store_true", help="Enable shared public messages in the new room")
     args = parser.parse_args()
 
     conv = (args.conversation_id or "").strip()
@@ -92,6 +93,7 @@ def main() -> None:
             conversation_id=conv,
             new_room=True,
             started=False,
+            share_context=bool(args.share_context),
         )
         print(json.dumps({"ok": True, "room_id": meta["room_id"], "room": meta}, ensure_ascii=False))
         return

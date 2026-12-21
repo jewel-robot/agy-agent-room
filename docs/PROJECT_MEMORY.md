@@ -54,10 +54,14 @@
 3. **跨进程状态与文件安全**：
    - 所有数据目录使用 `0o700`、文件使用 `0o600`、`O_NOFOLLOW` / `lstat` 拒绝符号链接；写入统一使用临时文件 + `os.replace` 原子替换 + `fcntl.flock`（Windows 用 `msvcrt.locking`）跨进程锁。
    - Sidecar 与 MCP Server 间通过 `${PLUGIN_DATA}/live_state.json`（含 `pid` 存活校验与 `started_epoch_ms`）共享实时运行状态，通过 `${PLUGIN_DATA}/cancel_requests/<room_id>.cancel` 实现跨进程中止（<200ms 响应）。
-   - `EventStore` 压缩时保留 `uid` 防重复、支持仅钩子写入触发压缩、提供按字节预算的前向分页（`after_rev` / `latest_rev` / `has_more` / `epoch`），前端用单调状态机 `decideSnapshotUpdate` + `viewSeq` 拦截过期轮询。
+   - `EventStore` 启动时逐行读取完整的 JSONL 记录。压缩时保留稳定的 `uid`，为公开消息预留最多 200 条记录，预留量上限为总容量的一半。首次公开时将消息移至序列末尾，按发布顺序交付。仅有 Hook 写入时也会触发压缩。
+   - 面板通过 `after_rev`、`latest_rev`、`has_more` 和 `epoch` 按字节预算向前分页。前端使用 `decideSnapshotUpdate` 和 `viewSeq` 拦截过期轮询。
+   - 创建房间时通过 `share_context` 选择共享范围，默认关闭。公开消息包括 `room_report` 发布的 `kind="消息"` 记录和成功轮次的最终答复。工具事件会清除候选答复，CLI 确认轮次完成后仅发布最后一条有效答复。
+   - `rooms.json` 通过 `threads` 和 `last_seen_uid` 保存当前会话和游标。切换时将旧会话的 Agent 和游标写入本房间的 `thread_history`。切回时恢复原游标，校验截止点并跳过该会话自己的回复。保存会话和发布答复期间继续占用并发名额，发布失败时恢复原会话和游标。
+   - `src/group_context.py` 每次最多补充 24 条消息、合计 12000 个字符。正文每行加 `> ` 前缀，引用块放在 `Current task:` 之前。
 4. **子进程与 CLI 实测坑**：
    - Linux/容器下被 `SIGKILL` 的后代进程变成僵尸态（`'Z'`）后 `os.killpg(pgid, 0)` 仍会返回成功，必须检查 `/proc/<pid>/stat` 排除僵尸进程，避免退出清理白等。
-   - `codex exec --json` 会在流重连时输出非致命 `{"type":"error","message":"Reconnecting... 1/5"}`，仅以 `turn.failed` 或非零退出码判定失败；`resume` 场景下 `-a never -s <sandbox>` 必须放在 `exec resume <thread_id>` **之前**才能正确覆盖沙箱模式。
+   - `codex exec --json` 会在流重连时输出非致命 `{"type":"error","message":"Reconnecting... 1/5"}`。轮次成功需收到 `turn.completed` 和有效的最终答复，且 CLI 正常退出。`resume` 场景下 `-a never -s <sandbox>` 必须放在 `exec resume <thread_id>` **之前**才能正确覆盖沙箱模式。
    - 本机环境存在 `HTTP_PROXY=http://127.0.0.1:7897`，Python 3.8 `urllib` 测试请求本地 `127.0.0.1` 回环服务时需使用 `build_opener(ProxyHandler({}))` 绕过代理。
    - 终端沙箱内 `curl` 无法直连宿主 Language Server 端口（刷新 MCP 时需在单条命令上开启 `BypassSandbox: true` 并加 `--noproxy '*'`）。
    - `ui/panel.html` 严格禁止出现 `innerHTML` 与 `window.prompt`（甚至注释中都不要出现这两个字面量，以免触发自动化安全断言）。

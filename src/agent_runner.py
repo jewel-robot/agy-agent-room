@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 import inspect
 import json
@@ -15,7 +16,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import IO, Any, BinaryIO, Callable, Dict, List, Optional, Tuple
+from typing import IO, Any, BinaryIO, Callable, ContextManager, Dict, List, Optional, Tuple
 import uuid
 
 from .events import EventStore, _ensure_private_dir, open_private_file
@@ -272,11 +273,16 @@ class TurnRecord:
     usage: Optional[Dict[str, Any]] = None
     done_event: threading.Event = field(default_factory=threading.Event, repr=False)
     cancel_requested: bool = False
+    finalizing: bool = False
     timed_out: bool = False
     terminated: bool = False
     process: Optional[subprocess.Popen] = field(default=None, repr=False)
     request_id: Any = None
     conversation_id: str = ""
+    share_context: bool = False
+    context_until_uid: Optional[str] = None
+    shared_messages_delivered: int = 0
+    public_message_uid: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not self.last_activity:
@@ -305,7 +311,13 @@ class TurnRecord:
             "tool_count": self.tool_count,
             "last_activity": self.last_activity,
             "changed_files": list(self.changed_files),
+            "share_context": self.share_context,
+            "context_until_uid": self.context_until_uid,
         }
+        if self.share_context:
+            data["shared_messages_delivered"] = self.shared_messages_delivered
+        if self.public_message_uid:
+            data["public_message_uid"] = self.public_message_uid
         if self.usage:
             data["usage"] = self.usage
         if self.error:
@@ -320,8 +332,15 @@ class TurnRecord:
             parts = [header, "\n\n".join(self.answers)]
             if self.changed_files:
                 parts.append("已变更文件: " + ", ".join(self.changed_files[:20]))
+            meta_lines: List[str] = []
+            if self.public_message_uid:
+                meta_lines.append(f"公开消息: {self.public_message_uid}")
+            if self.context_until_uid:
+                meta_lines.append(f"context_until_uid: {self.context_until_uid}")
             if self.resume_command:
-                parts.append(f"终端续接: `{self.resume_command}`")
+                meta_lines.append(f"终端续接: `{self.resume_command}`")
+            if meta_lines:
+                parts.append("\n".join(meta_lines))
             return "\n\n".join(parts)
         if self.status == "running":
             return (
@@ -541,6 +560,12 @@ class TurnManager:
         is_cancelled_cb: Optional[Callable[[], bool]] = None,
         on_thread_started: Optional[Callable[..., None]] = None,
         on_process_started: Optional[Callable[[str], None]] = None,
+        shared_context: Optional[str] = None,
+        share_context: bool = False,
+        context_until_uid: Optional[str] = None,
+        shared_messages_delivered: int = 0,
+        defer_thread_binding: bool = False,
+        completion_context: Optional[Callable[[TurnRecord], ContextManager[None]]] = None,
     ) -> TurnRecord:
         """Validate arguments, enforce 4-tier concurrency locks, and launch the selected CLI agent."""
         if not isinstance(params, dict):
@@ -653,6 +678,9 @@ class TurnManager:
                 model=model,
                 request_id=request_id,
                 conversation_id=(conversation_id or "").strip(),
+                share_context=bool(share_context),
+                context_until_uid=context_until_uid,
+                shared_messages_delivered=int(shared_messages_delivered or 0),
             )
             self._active_turns[slot_key] = record
             self._history.append(record)
@@ -672,7 +700,9 @@ class TurnManager:
             cmd = adapter.build_command(
                 binary_path, mode=mode, model=model, thread_id=thread_id, workspace=workspace,
             )
-            payload = adapter.build_stdin_payload(message, mode=mode, thread_id=thread_id)
+            payload = adapter.build_stdin_payload(
+                message, mode=mode, thread_id=thread_id, shared_context=shared_context,
+            )
             child_env = adapter.build_env(binary_path, mode=mode)
             parser = adapter.create_parser(workspace)
             diag_file = tempfile.TemporaryFile()
@@ -696,7 +726,20 @@ class TurnManager:
             self._persist_live_state()
             worker = threading.Thread(
                 target=self._run_turn,
-                args=(record, adapter, parser, store, process, diag_file, workspace, message, progress_cb, on_thread_started),
+                args=(
+                    record,
+                    adapter,
+                    parser,
+                    store,
+                    process,
+                    diag_file,
+                    workspace,
+                    message,
+                    progress_cb,
+                    on_thread_started,
+                    defer_thread_binding,
+                    completion_context,
+                ),
                 daemon=True,
                 name=f"agent-turn-{record.room_id}-{record.agent}-{record.turn_id}",
             )
@@ -880,7 +923,7 @@ class TurnManager:
         targets: List[TurnRecord] = []
         with self._lock:
             for rec in self._active_turns.values():
-                if rec.status != "running" or rec.room_id != room_id:
+                if rec.status != "running" or rec.finalizing or rec.room_id != room_id:
                     continue
                 if not self._matches_conversation(rec, conversation_id):
                     continue
@@ -954,7 +997,7 @@ class TurnManager:
                     f"Multiple agent turns are running ({desc}). Specify `room_id`, `agent`, or `turn_id` to cancel one."
                 )
 
-            if target is None:
+            if target is None or target.finalizing:
                 return None
             target.cancel_requested = True
             target.error = reason
@@ -977,11 +1020,14 @@ class TurnManager:
         with self._lock:
             running = [r for r in self._active_turns.values() if r.status == "running"]
             for rec in running:
+                if rec.finalizing:
+                    continue
                 rec.cancel_requested = True
                 rec.error = "MCP 服务器正在退出"
                 rec.last_activity = rec.error
         for rec in running:
-            self._terminate_record_process(rec, grace_seconds=1.0)
+            if rec.cancel_requested:
+                self._terminate_record_process(rec, grace_seconds=1.0)
         for rec in running:
             rec.done_event.wait(timeout=2.0)
         self._persist_live_state()
@@ -998,11 +1044,15 @@ class TurnManager:
         message: str,
         progress_cb: Optional[Callable[[int, str], None]],
         on_thread_started: Optional[Callable[..., None]],
+        defer_thread_binding: bool = False,
+        completion_context: Optional[Callable[[TurnRecord], ContextManager[None]]] = None,
     ) -> None:
         turn_failed = ""
         last_error = ""
         stderr_tail = ""
         step_counter = 0
+        candidate_uid: Optional[str] = None
+        final_uid: Optional[str] = None
         progress_lock = threading.Lock()
         tool_throttle: Dict[str, float] = {}
         tool_started_at: Dict[str, float] = {}
@@ -1026,7 +1076,7 @@ class TurnManager:
 
         def on_timeout() -> None:
             with self._lock:
-                if record.status != "running":
+                if record.status != "running" or record.finalizing:
                     return
                 record.timed_out = True
                 record.error = f"执行超过 {record.timeout_seconds} 秒超时限制"
@@ -1043,7 +1093,7 @@ class TurnManager:
                 )
 
         def handle_event(uev: UnifiedEvent) -> None:
-            nonlocal turn_failed, last_error
+            nonlocal turn_failed, last_error, candidate_uid, final_uid
             if uev.kind == "thread_started" and uev.thread_id:
                 try:
                     valid_tid = validate_thread_id(uev.thread_id)
@@ -1052,7 +1102,8 @@ class TurnManager:
                 if valid_tid and valid_tid != record.thread_id:
                     record.thread_id = valid_tid
                     record.resume_command = adapter.format_resume_command(valid_tid)
-                    _invoke_thread_callback(on_thread_started, record.room_id, valid_tid, record.agent)
+                    if not defer_thread_binding:
+                        _invoke_thread_callback(on_thread_started, record.room_id, valid_tid, record.agent)
                     store.add(
                         record.turn_id,
                         "插件",
@@ -1073,10 +1124,12 @@ class TurnManager:
             elif uev.kind == "message":
                 text = (uev.text or "").strip()
                 if text:
+                    msg_key = f"{record.turn_id}:{record.agent}:msg:{len(record.answers)}"
                     record.answers.append(uev.text)
                     msg_meta = dict(uev.meta)
                     msg_meta.update(
                         {
+                            "turn_id": record.turn_id,
                             "thread_id": record.thread_id,
                             "mode": record.mode,
                             "workspace_name": workspace.name,
@@ -1084,21 +1137,26 @@ class TurnManager:
                             "agent_display_name": record.agent_display_name,
                         }
                     )
-                    store.add(
+                    ev_rec = store.add(
                         record.turn_id,
                         record.agent_display_name,
                         "消息",
                         "回复",
                         uev.text,
                         status="completed",
+                        item_key=msg_key,
                         meta=msg_meta,
                     )
+                    candidate_uid = ev_rec["uid"] if uev.is_final else None
+                    final_uid = None
                     emit_progress(f"已收到 {record.agent_display_name} 回复")
             elif uev.kind in ("tool_started", "tool_updated", "tool_completed"):
+                candidate_uid = final_uid = None
                 self._record_unified_tool(
                     record, store, workspace, uev, tool_throttle, tool_started_at, seen_tools, emit_progress
                 )
             elif uev.kind == "turn_completed":
+                final_uid = candidate_uid if uev.is_final else None
                 if isinstance(uev.usage, dict) and uev.usage:
                     record.usage = uev.usage
             elif uev.kind == "turn_failed":
@@ -1121,6 +1179,18 @@ class TurnManager:
 
         try:
             with diag_file:
+                dispatch_meta: Dict[str, Any] = {
+                    "mode": record.mode,
+                    "workspace_name": workspace.name,
+                    "thread_id": record.thread_id,
+                    "room_id": record.room_id,
+                    "target_agent": record.agent,
+                    "target_agent_display_name": record.agent_display_name,
+                }
+                if record.context_until_uid is not None:
+                    dispatch_meta["context_until_uid"] = record.context_until_uid
+                if record.share_context:
+                    dispatch_meta["shared_messages_delivered"] = record.shared_messages_delivered
                 store.add(
                     record.turn_id,
                     "Antigravity",
@@ -1128,13 +1198,7 @@ class TurnManager:
                     f"交给 {record.agent_display_name} · {record.mode} ({workspace.name})",
                     message,
                     status="running",
-                    meta={
-                        "mode": record.mode,
-                        "workspace_name": workspace.name,
-                        "thread_id": record.thread_id,
-                        "room_id": record.room_id,
-                        "target_agent": record.agent,
-                    },
+                    meta=dispatch_meta,
                 )
 
                 watchdog = threading.Timer(record.timeout_seconds, on_timeout)
@@ -1209,6 +1273,10 @@ class TurnManager:
                 diag_file.seek(max(0, size - 3000))
                 stderr_tail = diag_file.read().decode("utf-8", "replace").strip()
 
+            # The CLI has exited. Keep the slot until publication finishes, but close cancellation.
+            watchdog.cancel()
+            with self._lock:
+                record.finalizing = True
             base_status_meta = {
                 "elapsed_seconds": record.elapsed_seconds(),
                 "thread_id": record.thread_id,
@@ -1239,12 +1307,20 @@ class TurnManager:
                     status="failed",
                     meta=base_status_meta,
                 )
-            elif returncode == 0 and not turn_failed and thread_ok and record.answers:
-                record.status = "completed"
+            elif returncode == 0 and not turn_failed and thread_ok and final_uid:
+                with completion_context(record) if completion_context else nullcontext():
+                    published = store.mark_shared([final_uid], extra_meta={"thread_id": record.thread_id})
+                    if not published:
+                        raise RuntimeError("Final response is no longer available for publication.")
+                record.public_message_uid = final_uid
+                record.answers = [record.answers[-1]]
                 usage_text = json.dumps(record.usage, ensure_ascii=False) if record.usage else ""
                 done_meta = dict(base_status_meta)
                 done_meta["usage"] = record.usage
                 done_meta["changed_files"] = record.changed_files[:20]
+                done_meta["public_message_uid"] = final_uid
+                if record.context_until_uid:
+                    done_meta["context_until_uid"] = record.context_until_uid
                 store.add(
                     record.turn_id,
                     "插件",
@@ -1254,6 +1330,7 @@ class TurnManager:
                     status="completed",
                     meta=done_meta,
                 )
+                record.status = "completed"
             else:
                 record.status = "failed"
                 record.error = turn_failed or last_error or stderr_tail or "No completed agent response."

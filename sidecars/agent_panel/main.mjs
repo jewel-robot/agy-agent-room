@@ -73,6 +73,9 @@ app.api(
     if (typeof data.title === 'string' && data.title.trim()) {
       cliArgs.push('--title', data.title.trim().slice(0, 80));
     }
+    if (Boolean(data.share_context)) {
+      cliArgs.push('--share-context');
+    }
     const created = await runPanelApi('create', cliArgs);
     if (!created.ok) return created;
     return store.getSnapshot({ conversationId, roomId: created.room_id, afterRev: 0 });

@@ -93,19 +93,17 @@ class PiStreamParser(StreamParser):
                     text = extract_text_blocks(msg.get("content"))
                     if text.strip():
                         self._emitted_texts.append(text.strip())
-                        out.append(UnifiedEvent(kind="message", text=text, is_final=True))
+                        out.append(UnifiedEvent(kind="message", text=text, is_final=stop_reason in ("", "stop")))
 
         elif ev_type == "agent_end":
             if not self._emitted_texts:
                 messages = event.get("messages")
-                if isinstance(messages, list):
-                    for msg in reversed(messages):
-                        if isinstance(msg, dict) and msg.get("role") == "assistant":
-                            text = extract_text_blocks(msg.get("content"))
-                            if text.strip():
-                                self._emitted_texts.append(text.strip())
-                                out.append(UnifiedEvent(kind="message", text=text, is_final=True))
-                                break
+                msg = messages[-1] if isinstance(messages, list) and messages else None
+                if isinstance(msg, dict) and msg.get("role") == "assistant":
+                    text = extract_text_blocks(msg.get("content"))
+                    stop_reason = str(msg.get("stopReason") or "").lower()
+                    if text.strip() and stop_reason in ("", "stop"):
+                        out.append(UnifiedEvent(kind="message", text=text, is_final=True))
             out.append(UnifiedEvent(kind="turn_completed", usage=dict(self._usage) or None))
 
         elif ev_type == "error":

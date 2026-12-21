@@ -8,7 +8,7 @@ from pathlib import Path
 import signal
 import sys
 import threading
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, ContextManager, Dict, List, Optional
 from urllib.parse import unquote, urlparse
 
 from .agent_runner import (
@@ -16,12 +16,14 @@ from .agent_runner import (
     DEFAULT_TIMEOUT_SECONDS,
     TurnCancelledError,
     TurnManager,
+    TurnRecord,
     resolve_workspace,
     validate_thread_id,
 )
 from .events import EventStore, resolve_data_dir
+from .group_context import build_shared_context
 from .http_panel import HttpPanelServer
-from .rooms import HOOK_CALL_ID, RoomManager, normalize_tool_arguments, validate_room_id
+from .rooms import HOOK_CALL_ID, RoomManager, normalize_tool_arguments, room_thread_info, validate_room_id
 
 
 SERVER_NAME = "agent-room"
@@ -81,9 +83,12 @@ def _build_tools(agent_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
                 + ") in an isolated Agent Room. "
                 "Each Antigravity conversation defaults to its own dedicated Room; pass `agent` to choose "
                 "which CLI agent replies (different agents can run concurrently in `review` mode inside the same Room!). "
+                "Each agent's CLI session in a room is resumed automatically unless a different `thread_id` is passed. "
+                "Create a room with `share_context=true` to incrementally share public messages (up to 24 messages / 12,000 chars) "
+                "with other members; pass `context_until_uid` (e.g. a `room_report` `uid`) so parallel reviews share the same baseline. "
                 "Pass `new_room=true` (optionally with `room_title`) to open an additional room in the same conversation, "
                 "or `room_id` to target a specific room. Multiple `review` turns run in parallel; `work` turns in the "
-                "same workspace are mutually exclusive across all agents. Reuse `thread_id` for follow-ups or terminal resume."
+                "same workspace are mutually exclusive across all agents."
             ),
             "inputSchema": {
                 "type": "object",
@@ -127,6 +132,21 @@ def _build_tools(agent_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
                         "type": "boolean",
                         "default": False,
                         "description": "Set true to create an additional fresh Room inside this conversation.",
+                    },
+                    "share_context": {
+                        "type": "boolean",
+                        "description": (
+                            "Enable (true) or disable (false) incremental sharing of public messages when creating a room. "
+                            "Defaults to false on creation; omit when reusing an existing room."
+                        ),
+                    },
+                    "context_until_uid": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": (
+                            "Optional public message `uid` cutoff for a shared room (share_context=true). "
+                            "Use the same `uid` across parallel independent reviews; omit to use the latest public message."
+                        ),
                     },
                     "mode": {
                         "type": "string",
@@ -306,7 +326,9 @@ def _build_tools(agent_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
             "name": "room_report",
             "description": (
                 "Record a high-level Antigravity milestone (design proposal, revision, or final review "
-                "verdict) in the active Agent Room. Omit secrets and private reasoning."
+                "verdict) in the active Agent Room. When `kind='消息'`, the message is marked public and "
+                "returns its `uid` so it can serve as a shared-room baseline (`context_until_uid`). "
+                "Omit secrets and private reasoning."
             ),
             "inputSchema": {
                 "type": "object",
@@ -318,6 +340,10 @@ def _build_tools(agent_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
                     "detail": {"type": "string"},
                     "turn": {"type": "string"},
                     "room_id": {"type": "string"},
+                    "room_title": {"type": "string", "minLength": 1},
+                    "workspace": {"type": "string", "minLength": 1},
+                    "new_room": {"type": "boolean", "default": False},
+                    "share_context": {"type": "boolean"},
                 },
             },
         },
@@ -381,6 +407,7 @@ class McpServer:
         decorated: List[Dict[str, Any]] = []
         for meta in room_list:
             item = dict(meta)
+            item.pop("thread_history", None)
             active_in_room = self.turns.active_summaries(room_id=meta["room_id"])
             item["running"] = len(active_in_room) > 0
             item["running_agents"] = [a["agent"] for a in active_in_room]
@@ -451,6 +478,8 @@ class McpServer:
                         "conversation_id": conv,
                         "rooms": decorated_rooms,
                         "has_other_rooms": False,
+                        "share_context": False,
+                        "last_seen_uid": {},
                         "active_turn": active_list[-1] if active_list else None,
                         "active_turns": active_list,
                         "recent_turns": self.turns.recent_turns(limit=8),
@@ -466,6 +495,8 @@ class McpServer:
                 "conversation_id": conv,
                 "rooms": decorated_rooms,
                 "has_other_rooms": has_other_rooms,
+                "share_context": False,
+                "last_seen_uid": {},
                 "epoch": 1,
                 "rev": 0,
                 "latest_rev": 0,
@@ -491,6 +522,8 @@ class McpServer:
                 "default_agent": selected.get("default_agent"),
                 "thread_id": selected.get("thread_id"),
                 "threads": selected.get("threads") or {},
+                "share_context": bool(selected.get("share_context", False)),
+                "last_seen_uid": dict(selected.get("last_seen_uid") or {}),
                 "scope": scope,
                 "conversation_id": conv,
                 "rooms": decorated_rooms,
@@ -518,7 +551,12 @@ class McpServer:
             epoch=epoch,
         )
 
-    def _ui_create_room(self, title: Optional[str], conversation_id: str) -> Dict[str, Any]:
+    def _ui_create_room(
+        self,
+        title: Optional[str],
+        conversation_id: str,
+        share_context: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         workspace = self.rooms.resolve_workspace_for_conversation(conversation_id) or self.turns.default_workspace
         meta, _ = self.rooms.resolve_or_create_room(
             workspace=workspace,
@@ -526,6 +564,7 @@ class McpServer:
             conversation_id=conversation_id,
             new_room=True,
             started=False,
+            share_context=share_context,
         )
         return self._build_panel_snapshot(
             room_id=meta["room_id"],
@@ -885,7 +924,10 @@ class McpServer:
         elif name == "agent_room_create":
             raw_title = arguments.get("title")
             title_val = raw_title if isinstance(raw_title, str) and raw_title.strip() else None
-            snap = self._ui_create_room(title=title_val, conversation_id=conv_val)
+            raw_share = arguments.get("share_context")
+            if raw_share is not None and not isinstance(raw_share, bool):
+                raise ValueError("share_context must be a boolean.")
+            snap = self._ui_create_room(title=title_val, conversation_id=conv_val, share_context=raw_share)
             self.reply(
                 request_id,
                 {
@@ -958,6 +1000,18 @@ class McpServer:
                     room_title = arguments.get("room_title")
                     if room_title is not None and not isinstance(room_title, str):
                         raise ValueError("room_title must be a string.")
+                    raw_new_room = arguments.get("new_room", False)
+                    if not isinstance(raw_new_room, bool):
+                        raise ValueError("new_room must be a boolean.")
+                    raw_share = arguments.get("share_context")
+                    if raw_share is not None and not isinstance(raw_share, bool):
+                        raise ValueError("share_context must be a boolean.")
+                    raw_cutoff = arguments.get("context_until_uid")
+                    context_until_uid: Optional[str] = None
+                    if raw_cutoff is not None:
+                        if not isinstance(raw_cutoff, str) or not raw_cutoff.strip():
+                            raise ValueError("context_until_uid must be a non-empty string.")
+                        context_until_uid = raw_cutoff.strip()
                     workspace = resolve_workspace(
                         arguments.get("workspace"),
                         self.turns.default_workspace,
@@ -975,15 +1029,56 @@ class McpServer:
                         thread_id=thread_id,
                         agent=explicit_agent,
                         conversation_id=conv_id,
-                        new_room=arguments.get("new_room", False),
+                        new_room=raw_new_room,
+                        share_context=raw_share,
+                        bind_thread_on_commit=False,
                     ) as (meta, store, commit):
-                        default_agent = meta.get("default_agent")
-                        if thread_id and explicit_agent is None:
-                            default_agent = next(
-                                (agent for agent, tid in meta["threads"].items() if tid == thread_id), default_agent,
+                        owner, last_seen = room_thread_info(meta, thread_id) if thread_id else (None, None)
+                        default_agent = owner or meta.get("default_agent")
+                        adapter = self.turns.resolve_agent(explicit_agent, room_default=default_agent)
+                        agent_id = adapter.meta.id
+                        bound_thread_id = meta["threads"].get(agent_id)
+                        effective_thread_id = thread_id
+                        if not thread_id and bound_thread_id and adapter.meta.supports_resume:
+                            effective_thread_id = bound_thread_id
+                            owner = agent_id
+                            last_seen = meta["last_seen_uid"].get(agent_id)
+
+                        room_share_context = meta["share_context"]
+                        if not room_share_context:
+                            if context_until_uid is not None:
+                                raise ValueError("context_until_uid can only be used in a room with share_context=true.")
+                            ctx_bundle = None
+                        else:
+                            ctx_bundle = build_shared_context(
+                                public_messages=store.public_messages(),
+                                room_id=meta["room_id"],
+                                agent_id=agent_id,
+                                mode=str(arguments.get("mode", "review")),
+                                current_message=str(arguments.get("message") or ""),
+                                effective_thread_id=effective_thread_id,
+                                last_seen_uid=last_seen,
+                                context_until_uid=context_until_uid,
+                                is_fresh_or_switched_session=owner is None,
                             )
+
+                        turn_params = dict(arguments)
+                        turn_params["agent"] = agent_id
+                        if effective_thread_id:
+                            turn_params["thread_id"] = effective_thread_id
+                        defer_binding = (thread_id is not None) or (bound_thread_id is not None)
+
+                        def _completion_context(done_rec: TurnRecord) -> ContextManager[None]:
+                            return self.rooms.commit_turn_success(
+                                done_rec.room_id,
+                                done_rec.agent,
+                                thread_id=done_rec.thread_id,
+                                last_seen_uid=done_rec.context_until_uid,
+                                update_last_seen=room_share_context,
+                            )
+
                         record = self.turns.start_turn(
-                            arguments,
+                            turn_params,
                             room_id=meta["room_id"],
                             room_title=meta["title"],
                             room_default_agent=default_agent,
@@ -995,6 +1090,12 @@ class McpServer:
                             is_cancelled_cb=_is_cancelled,
                             on_thread_started=self.rooms.bind_thread,
                             on_process_started=commit,
+                            shared_context=(ctx_bundle.stdin_block if ctx_bundle is not None else None),
+                            share_context=room_share_context,
+                            context_until_uid=(ctx_bundle.cutoff_uid if ctx_bundle is not None else None),
+                            shared_messages_delivered=(len(ctx_bundle.delivered_uids) if ctx_bundle is not None else 0),
+                            defer_thread_binding=defer_binding,
+                            completion_context=_completion_context,
                         )
 
                 except TurnCancelledError:
@@ -1199,13 +1300,14 @@ class McpServer:
             lines = []
             for r in room_list:
                 status = " [运行中]" if r["running"] else ""
+                share_tag = " [共享上下文]" if r.get("share_context") else ""
                 threads_map = r.get("threads") if isinstance(r.get("threads"), dict) else {}
                 if threads_map:
                     thread_desc = ", ".join(f"{k}:{v}" for k, v in threads_map.items())
                 else:
                     thread_desc = str(r.get("thread_id") or "pending")
                 lines.append(
-                    f"- {r['title']} (`{r['room_id']}`){status} · threads: {thread_desc} · {r.get('workspace') or ''}"
+                    f"- {r['title']} (`{r['room_id']}`){status}{share_tag} · threads: {thread_desc} · {r.get('workspace') or ''}"
                 )
             text = "\n".join(lines)
         self.reply(
@@ -1276,6 +1378,10 @@ class McpServer:
         detail = arguments.get("detail")
         turn = arguments.get("turn")
         raw_room_id = arguments.get("room_id")
+        raw_room_title = arguments.get("room_title")
+        raw_workspace = arguments.get("workspace")
+        raw_new_room = arguments.get("new_room", False)
+        raw_share = arguments.get("share_context")
         if (
             kind not in ("消息", "工具", "状态")
             or not isinstance(title, str)
@@ -1283,49 +1389,77 @@ class McpServer:
             or not isinstance(detail, str)
             or (turn is not None and not isinstance(turn, str))
             or (raw_room_id is not None and not isinstance(raw_room_id, str))
+            or (raw_room_title is not None and not isinstance(raw_room_title, str))
+            or (raw_workspace is not None and not isinstance(raw_workspace, str))
+            or not isinstance(raw_new_room, bool)
+            or (raw_share is not None and not isinstance(raw_share, bool))
         ):
             self.error(request_id, -32602, "Invalid room_report arguments")
             return
+        if raw_room_id is not None and raw_new_room:
+            raise ValueError("Cannot pass both room_id and new_room=true.")
 
         turn_label = (turn or "").strip() or "桌面对话"
-        conv_id = self._resolve_tool_conversation_id("room_report", arguments)
+        workspace = None
+        if raw_workspace is not None:
+            workspace = resolve_workspace(raw_workspace, None, self.turns.allowed_roots)
+        conv_id = self._resolve_tool_conversation_id("room_report", arguments, workspace=workspace)
+        room_title = (raw_room_title or "").strip() or None
+        selected = None
         if raw_room_id is not None:
             selected = self.rooms.get_room(raw_room_id)
             if selected is None or (selected.get("conversation_id") or "") != conv_id:
                 raise ValueError(f"Room `{raw_room_id}` does not belong to the current conversation.")
-        else:
+        elif not raw_new_room:
             selected, _ = self.rooms.resolve_panel_view(conversation_id=conv_id)
+
         if selected is not None:
+            if raw_share is not None and raw_share != selected["share_context"]:
+                raise ValueError(
+                    f"Room `{selected['room_id']}` already has share_context={selected['share_context']}; "
+                    f"pass new_room=true to create a room with a different sharing scope."
+                )
+            if workspace is not None and selected.get("workspace") != str(workspace):
+                self.rooms.bind_workspace(selected["room_id"], conv_id, workspace)
             store = self.rooms.get_store(selected["room_id"])
-            store.add(
-                turn_label[:80],
-                "Antigravity",
-                kind,
-                "里程碑 · " + title.strip(),
-                detail,
-                meta={"milestone": True, "room_id": selected["room_id"]},
-            )
-        elif self.events is not None and not conv_id:
-            self.events.add(
-                turn_label[:80],
-                "Antigravity",
-                kind,
-                "里程碑 · " + title.strip(),
-                detail,
-                meta={"milestone": True},
-            )
+        elif (
+            self.events is not None and not conv_id and not raw_new_room
+            and raw_share is None and not room_title and workspace is None
+        ):
+            store = self.events
         else:
-            ws = self.turns.default_workspace or self.rooms.resolve_workspace_for_conversation(conv_id) or Path.cwd()
-            meta, store = self.rooms.resolve_or_create_room(workspace=ws, conversation_id=conv_id, started=True)
-            store.add(
-                turn_label[:80],
-                "Antigravity",
-                kind,
-                "里程碑 · " + title.strip(),
-                detail,
-                meta={"milestone": True, "room_id": meta["room_id"]},
+            selected, store = self.rooms.resolve_or_create_room(
+                workspace=(
+                    workspace or self.rooms.resolve_workspace_for_conversation(conv_id)
+                    or self.turns.default_workspace or Path.cwd()
+                ),
+                room_title=room_title,
+                conversation_id=conv_id,
+                new_room=raw_new_room,
+                started=False,
+                share_context=raw_share,
             )
-        self.reply(request_id, {"content": [{"type": "text", "text": "已记录"}]})
+
+        room_id = selected["room_id"] if selected else None
+        report_meta: Dict[str, Any] = {"milestone": True}
+        if room_id:
+            report_meta["room_id"] = room_id
+        if kind == "消息":
+            report_meta["shared"] = True
+        rec = store.add(turn_label[:80], "Antigravity", kind, "里程碑 · " + title.strip(), detail, meta=report_meta)
+        text = f"已记录 · uid: {rec['uid']} · room: {room_id}" if room_id else "已记录"
+        self.reply(
+            request_id,
+            {
+                "content": [{"type": "text", "text": text}],
+                "structuredContent": {
+                    "uid": rec["uid"],
+                    "room_id": room_id,
+                    "shared": kind == "消息",
+                    "share_context": selected["share_context"] if selected else False,
+                },
+            },
+        )
 
     def _call_ui_poll(self, request_id: Any, arguments: Dict[str, Any], conv_id: str) -> None:
         after_rev = arguments.get("after_rev", 0)

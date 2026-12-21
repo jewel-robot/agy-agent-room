@@ -19,7 +19,7 @@ class HttpPanelServer:
         snapshot_provider: Callable[[Optional[str], str, int, Optional[int]], Dict[str, Any]],
         cancel_handler: Callable[[Optional[str], str], Dict[str, Any]],
         clear_handler: Callable[[Optional[str], str], Dict[str, Any]],
-        create_room_handler: Optional[Callable[[Optional[str], str], Dict[str, Any]]] = None,
+        create_room_handler: Optional[Callable[..., Dict[str, Any]]] = None,
     ) -> None:
         self.html_loader = html_loader
         self.snapshot_provider = snapshot_provider
@@ -130,7 +130,9 @@ class HttpPanelServer:
                     return
                 if parsed.path == "/rooms" and panel.create_room_handler is not None:
                     title_param = qs["title"][0] if ("title" in qs and qs["title"]) else None
-                    payload = panel.create_room_handler(title_param, self.conversation_id)
+                    raw_share = qs["share_context"][0].strip().lower() if ("share_context" in qs and qs["share_context"]) else ""
+                    share_ctx = raw_share in ("1", "true", "yes", "on")
+                    payload = panel.create_room_handler(title_param, self.conversation_id, share_context=share_ctx)
                     self._send_bytes(json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json")
                     return
                 self.send_error(404)

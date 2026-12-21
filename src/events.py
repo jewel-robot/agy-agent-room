@@ -13,10 +13,11 @@ Key guarantees:
 from __future__ import annotations
 
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import getpass
 import json
+import logging
 import os
 from pathlib import Path
 import stat
@@ -31,7 +32,6 @@ MAX_DETAIL_LEN = 8000
 MAX_META_JSON_LEN = 2400
 COMPACT_THRESHOLD_LINES = 1200
 COMPACT_THRESHOLD_BYTES = 2 * 1024 * 1024
-STARTUP_MAX_READ_BYTES = 4 * 1024 * 1024
 DEFAULT_PAGE_MAX_BYTES = 300 * 1024
 
 
@@ -190,6 +190,13 @@ def _sanitize_meta(meta: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         "path",
         "agent",
         "agent_display_name",
+        "shared",
+        "turn_id",
+        "room_id",
+        "target_agent",
+        "target_agent_display_name",
+        "context_until_uid",
+        "milestone",
     ):
         if key in cleaned:
             val = cleaned[key]
@@ -231,7 +238,7 @@ class EventStore:
         self.compact_threshold_lines = max(self.maxlen + 10, int(compact_threshold_lines))
         self.compact_threshold_bytes = max(32 * 1024, int(compact_threshold_bytes))
         self._lock = threading.Lock()
-        self._events: deque = deque(maxlen=self.maxlen)
+        self._events: List[Dict[str, Any]] = []
         self._by_key: Dict[str, Dict[str, Any]] = {}
         self._by_uid: Dict[str, Dict[str, Any]] = {}
         self._seen_uids: deque = deque(maxlen=max(3000, self.maxlen * 5))
@@ -250,7 +257,7 @@ class EventStore:
             self._file_path = safe_dir / file_name
             self._lock_path = safe_dir / lock_name
             with self._lock:
-                self._sync_from_disk_locked(startup=True)
+                self._sync_from_disk_locked()
 
     @property
     def file_path(self) -> Optional[Path]:
@@ -299,10 +306,15 @@ class EventStore:
                             timestamp=_now_iso(),
                             uid=None,
                         )
-                        self._append_disk_locked(record)
+                        try:
+                            self._append_disk_locked(record)
+                        except OSError as exc:
+                            logging.getLogger(__name__).warning("Failed to append event %s: %s", record["uid"], exc)
+                        else:
+                            self._compact_if_needed_locked()
                         return dict(record)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    logging.getLogger(__name__).warning("Failed to lock event log: %s", exc)
 
             if self._file_path is not None:
                 self._sync_from_disk_locked()
@@ -412,9 +424,76 @@ class EventStore:
         if len(self._seen_uids) == self._seen_uids.maxlen:
             old = self._seen_uids.popleft()
             self._seen_uid_set.discard(old)
-            self._by_uid.pop(old, None)
         self._seen_uids.append(uid)
         self._seen_uid_set.add(uid)
+
+    def mark_shared(
+        self,
+        uids: List[str],
+        extra_meta: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Mark existing events as publicly shared in publication order."""
+        if not uids:
+            return []
+        updated: List[Dict[str, Any]] = []
+        with self._lock, self._with_disk_lock() if self._file_path else nullcontext():
+            self._sync_from_disk_locked(already_locked=True)
+            for uid in uids:
+                existing = self._by_uid.get(uid)
+                if existing is None:
+                    continue
+                meta = dict(existing.get("meta") or {})
+                meta.update(extra_meta or {})
+                meta["shared"] = True
+                clean_meta = _sanitize_meta(meta)
+                if clean_meta == existing.get("meta"):
+                    updated.append(dict(existing))
+                    continue
+                # Only expose the reply in memory after the publication record has been written.
+                published = dict(existing, meta=clean_meta, updated_at=_now_iso())
+                self._append_disk_locked(published)
+                record = self._upsert_locked(
+                    turn=existing["turn"],
+                    actor=existing["actor"],
+                    kind=existing["kind"],
+                    title=existing["title"],
+                    detail=existing["detail"],
+                    status=existing["status"],
+                    item_key=existing.get("item_key"),
+                    meta=clean_meta,
+                    timestamp=existing["time"],
+                    updated_at=published["updated_at"],
+                    uid=uid,
+                )
+                updated.append(dict(record))
+            self._compact_if_needed_locked()
+        return updated
+
+    def public_messages(self) -> List[Dict[str, Any]]:
+        """Return all publicly shared events in publication order."""
+        with self._lock:
+            self._sync_from_disk_locked()
+            return [dict(ev) for ev in self._events if bool((ev.get("meta") or {}).get("shared"))]
+
+    def _evict_one_locked(self) -> None:
+        if not self._events:
+            return
+        shared_reserve = min(200, self.maxlen // 2)
+        evict_idx = 0
+        if bool((self._events[0].get("meta") or {}).get("shared")):
+            shared_count = sum(1 for ev in self._events if bool((ev.get("meta") or {}).get("shared")))
+            if shared_count <= shared_reserve:
+                for idx, ev in enumerate(self._events):
+                    if not bool((ev.get("meta") or {}).get("shared")):
+                        evict_idx = idx
+                        break
+        evicted = self._events.pop(evict_idx)
+        evicted_key = evicted.get("item_key")
+        if evicted_key and self._by_key.get(evicted_key) is evicted:
+            del self._by_key[evicted_key]
+        evicted_uid = evicted.get("uid")
+        if evicted_uid and self._by_uid.get(evicted_uid) is evicted:
+            del self._by_uid[evicted_uid]
 
     def _upsert_locked(
         self,
@@ -431,12 +510,19 @@ class EventStore:
         uid: Optional[str],
         updated_at: Optional[str] = None,
     ) -> Dict[str, Any]:
-        # Match by item_key first (live updates), then by uid (idempotent reload)
+        # Match by item_key first (live updates), then by uid (idempotent reload / shared publication)
         existing = self._by_key.get(item_key) if item_key else None
         if existing is None and uid:
             existing = self._by_uid.get(uid)
-            if existing is not None:
-                # Identical uid already in memory with no item_key change -> skip duplicate
+            if (
+                existing is not None
+                and existing["title"] == title
+                and existing["detail"] == detail
+                and existing["status"] == status
+                and existing["turn"] == turn
+                and (meta is None or (existing.get("meta") or None) == meta)
+            ):
+                # Identical uid already in memory with no content or meta change -> skip duplicate
                 return existing
 
         if existing is not None:
@@ -447,8 +533,10 @@ class EventStore:
                 and existing["detail"] == detail
                 and existing["status"] == status
                 and existing["turn"] == turn
+                and (meta is None or (existing.get("meta") or None) == meta)
             ):
                 return existing
+            was_shared = bool((existing.get("meta") or {}).get("shared"))
             self._rev += 1
             existing["turn"] = turn
             existing["actor"] = actor
@@ -458,10 +546,17 @@ class EventStore:
             existing["status"] = status
             if meta is not None:
                 existing["meta"] = meta
+            now_shared = bool((existing.get("meta") or {}).get("shared"))
             existing["updated_at"] = updated_at or timestamp
             existing["rev"] = self._rev
             if uid and uid != existing["uid"]:
                 self._remember_uid_locked(uid)
+            if not was_shared and now_shared:
+                try:
+                    self._events.remove(existing)
+                except ValueError:
+                    pass
+                self._events.append(existing)
             return existing
 
         record_uid = uid or os.urandom(10).hex()
@@ -502,14 +597,8 @@ class EventStore:
         if meta:
             record["meta"] = meta
 
-        if len(self._events) == self.maxlen:
-            evicted = self._events[0]
-            evicted_key = evicted.get("item_key")
-            if evicted_key and self._by_key.get(evicted_key) is evicted:
-                del self._by_key[evicted_key]
-            evicted_uid = evicted.get("uid")
-            if evicted_uid and self._by_uid.get(evicted_uid) is evicted:
-                del self._by_uid[evicted_uid]
+        if len(self._events) >= self.maxlen:
+            self._evict_one_locked()
 
         self._events.append(record)
         self._by_uid[record_uid] = record
@@ -522,20 +611,18 @@ class EventStore:
         if self._file_path is None:
             return
         encoded = (_serialize_disk_record(record) + "\n").encode("utf-8")
-        try:
-            fd = open_private_file(self._file_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
-            try:
-                os.write(fd, encoded)
-                st = os.fstat(fd)
-                self._file_offset = st.st_size
-                self._file_inode = (st.st_dev, st.st_ino)
-            finally:
-                os.close(fd)
-            self._file_lines += 1
-            if self._file_lines >= self.compact_threshold_lines or self._file_offset >= self.compact_threshold_bytes:
-                self._compact_disk_locked()
-        except OSError:
-            pass
+        fd = open_private_file(self._file_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "ab") as fh:
+            fh.write(encoded)
+            fh.flush()
+            st = os.fstat(fh.fileno())
+            self._file_offset = st.st_size
+            self._file_inode = (st.st_dev, st.st_ino)
+        self._file_lines += 1
+
+    def _compact_if_needed_locked(self) -> None:
+        if self._file_lines >= self.compact_threshold_lines or self._file_offset >= self.compact_threshold_bytes:
+            self._compact_disk_locked()
 
     def _compact_disk_locked(self) -> None:
         """Atomically compact events.jsonl while holding the cross-process lock."""
@@ -566,7 +653,7 @@ class EventStore:
             except OSError:
                 pass
 
-    def _sync_from_disk_locked(self, *, already_locked: bool = False, startup: bool = False) -> None:
+    def _sync_from_disk_locked(self, *, already_locked: bool = False) -> None:
         """Tail new JSONL lines written by external processes (e.g., hooks or another server)."""
         if self._file_path is None:
             return
@@ -585,7 +672,7 @@ class EventStore:
             except OSError:
                 return
             with self._with_disk_lock():
-                self._sync_from_disk_locked(already_locked=True, startup=startup)
+                self._sync_from_disk_locked(already_locked=True)
             return
 
         if not self._file_path.exists():
@@ -619,51 +706,41 @@ class EventStore:
         try:
             fd = open_private_file(self._file_path, os.O_RDONLY, 0o600)
             with os.fdopen(fd, "rb") as fh:
-                if startup and self._file_offset == 0 and st.st_size > STARTUP_MAX_READ_BYTES:
-                    fh.seek(st.st_size - STARTUP_MAX_READ_BYTES)
-                    fh.readline()  # discard partial first line
-                    self._file_offset = fh.tell()
-                else:
-                    fh.seek(self._file_offset)
-                raw = fh.read()
+                fh.seek(self._file_offset)
+                # A compacted file can still exceed 4 MiB. Its oldest rows may be protected public messages.
+                for raw_line in fh:
+                    if not raw_line.endswith(b"\n"):
+                        break
+                    self._file_offset += len(raw_line)
+                    line = raw_line.decode("utf-8", "replace").strip()
+                    if not line:
+                        continue
+                    self._file_lines += 1
+                    try:
+                        data = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    uid = data.get("uid") if isinstance(data.get("uid"), str) and data.get("uid") else None
+                    item_key = data.get("item_key") if isinstance(data.get("item_key"), str) and data.get("item_key") else None
+                    if uid and uid in self._seen_uid_set and not item_key and uid not in self._by_uid:
+                        continue
+                    self._upsert_locked(
+                        turn=_truncate((data.get("turn") or "桌面对话").strip() or "桌面对话", 80),
+                        actor=_truncate(data.get("actor") or "插件", 40),
+                        kind=_truncate(data.get("kind") or "状态", 20),
+                        title=_truncate(data.get("title") or "", MAX_TITLE_LEN),
+                        detail=_truncate(data.get("detail") or "", MAX_DETAIL_LEN),
+                        status=_truncate(data.get("status") or "", 30),
+                        item_key=item_key,
+                        meta=_sanitize_meta(data.get("meta")),
+                        timestamp=str(data.get("time") or _now_iso()),
+                        updated_at=str(data.get("updated_at") or data.get("time") or _now_iso()),
+                        uid=uid,
+                    )
         except OSError:
             return
 
-        last_nl = raw.rfind(b"\n")
-        if last_nl == -1:
-            return
-        consumed = raw[: last_nl + 1]
-        self._file_offset += len(consumed)
-
-        for line in consumed.decode("utf-8", "replace").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            self._file_lines += 1
-            try:
-                data = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(data, dict):
-                continue
-            uid = data.get("uid") if isinstance(data.get("uid"), str) and data.get("uid") else None
-            item_key = data.get("item_key") if isinstance(data.get("item_key"), str) and data.get("item_key") else None
-            if uid and uid in self._seen_uid_set and not item_key:
-                continue
-            self._upsert_locked(
-                turn=_truncate((data.get("turn") or "桌面对话").strip() or "桌面对话", 80),
-                actor=_truncate(data.get("actor") or "插件", 40),
-                kind=_truncate(data.get("kind") or "状态", 20),
-                title=_truncate(data.get("title") or "", MAX_TITLE_LEN),
-                detail=_truncate(data.get("detail") or "", MAX_DETAIL_LEN),
-                status=_truncate(data.get("status") or "", 30),
-                item_key=item_key,
-                meta=_sanitize_meta(data.get("meta")),
-                timestamp=str(data.get("time") or _now_iso()),
-                updated_at=str(data.get("updated_at") or data.get("time") or _now_iso()),
-                uid=uid,
-            )
-
         # Compact even when only external hooks have been writing
-        if self._file_lines >= self.compact_threshold_lines or st.st_size >= self.compact_threshold_bytes:
-            self._compact_disk_locked()
+        self._compact_if_needed_locked()

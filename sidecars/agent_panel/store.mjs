@@ -152,6 +152,7 @@ class RoomTailCache {
     let existing = (uid && this.byUid.get(uid)) || (itemKey && this.byKey.get(itemKey)) || null;
 
     if (existing) {
+      const wasShared = Boolean(existing.meta && existing.meta.shared);
       this.rev += 1;
       existing.title = String(obj.title ?? existing.title ?? '');
       existing.detail = String(obj.detail ?? existing.detail ?? '');
@@ -160,9 +161,17 @@ class RoomTailCache {
       if (obj.meta && typeof obj.meta === 'object') {
         existing.meta = existing.meta && typeof existing.meta === 'object' ? { ...existing.meta, ...obj.meta } : { ...obj.meta };
       }
+      const nowShared = Boolean(existing.meta && existing.meta.shared);
       existing.rev = this.rev;
       if (uid) this.byUid.set(uid, existing);
       if (itemKey) this.byKey.set(itemKey, existing);
+      if (!wasShared && nowShared) {
+        const curIdx = this.events.indexOf(existing);
+        if (curIdx >= 0) {
+          this.events.splice(curIdx, 1);
+          this.events.push(existing);
+        }
+      }
       return;
     }
 
@@ -188,8 +197,20 @@ class RoomTailCache {
     this.events.push(rec);
     if (uid) this.byUid.set(uid, rec);
     if (itemKey) this.byKey.set(itemKey, rec);
+    const sharedReserve = Math.min(200, Math.floor(MAX_EVENTS / 2));
     while (this.events.length > MAX_EVENTS) {
-      const evicted = this.events.shift();
+      let evictIdx = 0;
+      if (Boolean(this.events[0].meta && this.events[0].meta.shared)) {
+        let sharedCount = 0;
+        for (const e of this.events) {
+          if (e.meta && e.meta.shared) sharedCount += 1;
+        }
+        if (sharedCount <= sharedReserve) {
+          const nonSharedIdx = this.events.findIndex((e) => !(e.meta && e.meta.shared));
+          if (nonSharedIdx >= 0) evictIdx = nonSharedIdx;
+        }
+      }
+      const [evicted] = this.events.splice(evictIdx, 1);
       if (evicted.item_key && this.byKey.get(evicted.item_key) === evicted) {
         this.byKey.delete(evicted.item_key);
       }
@@ -318,6 +339,8 @@ export class SidecarRoomStore {
       default_agent: null,
       thread_id: null,
       threads: {},
+      share_context: false,
+      last_seen_uid: {},
       conversation_id: conv,
       rooms: [],
       epoch: 1,
@@ -350,10 +373,11 @@ export class SidecarRoomStore {
         if (ca !== cb) return ca < cb ? -1 : 1;
         return String(a.room_id || '').localeCompare(String(b.room_id || ''));
       })
-      .map((m) => {
+      .map(({ thread_history, ...m }) => {
         const roomTurns = Array.isArray(live.activeTurnsByRoom[m.room_id]) ? live.activeTurnsByRoom[m.room_id] : [];
         return {
           ...m,
+          share_context: Boolean(m.share_context),
           running: roomTurns.length > 0 || Boolean(live.activeByRoom[m.room_id]),
           running_agents: roomTurns.map((t) => t.agent_display_name || t.agent || 'Agent'),
         };
@@ -392,6 +416,8 @@ export class SidecarRoomStore {
       default_agent: selected.default_agent || null,
       thread_id: selected.thread_id || null,
       threads: selected.threads && typeof selected.threads === 'object' ? selected.threads : {},
+      share_context: Boolean(selected.share_context),
+      last_seen_uid: selected.last_seen_uid && typeof selected.last_seen_uid === 'object' ? selected.last_seen_uid : {},
       conversation_id: conv,
       rooms: visible,
       active_turn: activeTurns.length > 0 ? activeTurns[activeTurns.length - 1] : (live.activeByRoom[selId] || null),

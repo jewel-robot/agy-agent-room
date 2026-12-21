@@ -92,7 +92,7 @@ class ClaudeStreamParser(StreamParser):
         super().__init__(workspace)
         self._session_id: Optional[str] = None
         self._tools: Dict[str, Dict[str, Any]] = {}
-        self._emitted_texts: List[str] = []
+        self._last_text = ""
         self._tool_seq = 0
 
     def _maybe_session(self, event: Dict[str, Any], out: List[UnifiedEvent]) -> None:
@@ -126,9 +126,10 @@ class ClaudeStreamParser(StreamParser):
                     if btype == "text":
                         text = block.get("text")
                         if isinstance(text, str) and text.strip():
-                            self._emitted_texts.append(text.strip())
+                            self._last_text = text.strip()
                             out.append(UnifiedEvent(kind="message", text=text, is_final=True))
                     elif btype == "tool_use":
+                        self._last_text = ""
                         self._handle_tool_use(block, out)
 
         elif event_type == "user":
@@ -137,6 +138,7 @@ class ClaudeStreamParser(StreamParser):
             if isinstance(content, list):
                 for block in content:
                     if isinstance(block, dict) and block.get("type") == "tool_result":
+                        self._last_text = ""
                         self._handle_tool_result(block, out)
 
         elif event_type == "result":
@@ -148,11 +150,10 @@ class ClaudeStreamParser(StreamParser):
                 out.append(UnifiedEvent(kind="turn_failed", error=err_msg))
             else:
                 res_text = event.get("result")
-                if isinstance(res_text, str) and res_text.strip():
-                    if res_text.strip() not in self._emitted_texts:
-                        self._emitted_texts.append(res_text.strip())
-                        out.append(UnifiedEvent(kind="message", text=res_text, is_final=True))
-                out.append(UnifiedEvent(kind="turn_completed", usage=usage))
+                has_result = isinstance(res_text, str) and bool(res_text.strip())
+                if has_result and res_text.strip() != self._last_text:
+                    out.append(UnifiedEvent(kind="message", text=res_text, is_final=True))
+                out.append(UnifiedEvent(kind="turn_completed", usage=usage, is_final=has_result))
 
         elif event_type == "error":
             msg = extract_error_message(event, "Claude CLI error")

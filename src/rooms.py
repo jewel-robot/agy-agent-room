@@ -32,6 +32,7 @@ TOOL_DEFAULTS = {
     "agent_status": {"wait_seconds": 0},
     "agent_rooms": {"scope": "session"},
     "agent_panel": {"open_http": False},
+    "room_report": {"new_room": False},
 }
 
 
@@ -350,7 +351,53 @@ def _normalize_room_meta(raw: Dict[str, Any]) -> Dict[str, Any]:
     meta["threads"] = threads
     meta["thread_id"] = tid
     meta["default_agent"] = default_agent
+    meta["share_context"] = bool(meta.get("share_context", False))
+    raw_seen = meta.get("last_seen_uid")
+    last_seen: Dict[str, str] = {}
+    if isinstance(raw_seen, dict):
+        for k, v in raw_seen.items():
+            if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip():
+                last_seen[k.strip().lower()] = v.strip()
+    meta["last_seen_uid"] = last_seen
+    raw_history = meta.get("thread_history")
+    history = {}
+    if isinstance(raw_history, dict):
+        for thread_id, entry in raw_history.items():
+            if not isinstance(thread_id, str) or not thread_id.strip() or not isinstance(entry, dict):
+                continue
+            owner = entry.get("agent")
+            if not isinstance(owner, str) or not owner.strip():
+                continue
+            cursor = entry.get("last_seen_uid")
+            history[thread_id.strip()] = {
+                "agent": owner.strip().lower(),
+                "last_seen_uid": cursor.strip() if isinstance(cursor, str) and cursor.strip() else None,
+            }
+    meta["thread_history"] = history
     return meta
+
+
+def room_thread_info(meta: Dict[str, Any], thread_id: str) -> Tuple[Optional[str], Optional[str]]:
+    """Return the owner and cursor for an active or previously selected CLI session."""
+    for agent, active_id in meta["threads"].items():
+        if thread_id == active_id:
+            return agent, meta["last_seen_uid"].get(agent)
+    previous = meta["thread_history"].get(thread_id, {})
+    return previous.get("agent"), previous.get("last_seen_uid")
+
+
+def _select_thread(meta: Dict[str, Any], agent: str, thread_id: str) -> None:
+    current = meta["threads"].get(agent)
+    if current != thread_id:
+        history = meta["thread_history"]
+        seen = meta["last_seen_uid"]
+        if current:
+            history[current] = {"agent": agent, "last_seen_uid": seen.pop(agent, None)}
+        previous = history.pop(thread_id, None)
+        if previous and previous.get("last_seen_uid"):
+            seen[agent] = previous["last_seen_uid"]
+        meta["threads"][agent] = thread_id
+    meta["thread_id"] = thread_id
 
 
 def validate_room_id(raw: Optional[str]) -> Optional[str]:
@@ -466,6 +513,8 @@ class RoomManager:
                         "default_agent": "codex",
                         "thread_id": thread_id,
                         "threads": ({"codex": thread_id} if thread_id else {}),
+                        "share_context": False,
+                        "last_seen_uid": {},
                         "started": True,
                         "created_at": str(kept[0].get("time") or now),
                         "updated_at": str(kept[-1].get("time") or now),
@@ -589,6 +638,20 @@ class RoomManager:
             room = reg["rooms"].get(rid)
             return dict(room) if isinstance(room, dict) else None
 
+    def bind_workspace(self, room_id: str, conversation_id: str, workspace: Path) -> None:
+        """Bind an unassigned room without changing the active room or starting a turn."""
+        with cross_process_lock(self.lock_path):
+            reg = self._load_registry_locked()
+            room = reg["rooms"].get(room_id)
+            if room is None or (room.get("conversation_id") or "") != conversation_id:
+                raise ValueError(f"Room `{room_id}` does not belong to the current conversation.")
+            if room.get("workspace"):
+                if room["workspace"] != str(workspace):
+                    raise ValueError("This room belongs to another workspace.")
+                return
+            room["workspace"] = str(workspace)
+            self._save_registry_locked(reg)
+
     def count_rooms(self) -> int:
         with cross_process_lock(self.lock_path):
             reg = self._load_registry_locked()
@@ -674,11 +737,13 @@ class RoomManager:
         new_room: bool = False,
         mode: str = "review",
         started: bool = True,
+        share_context: Optional[bool] = None,
     ) -> Tuple[Dict[str, Any], EventStore]:
         """Create or select a room outside of an agent launch."""
         with self.prepare_room(
             workspace=workspace, room_id=room_id, room_title=room_title, thread_id=thread_id,
             agent=agent, conversation_id=conversation_id, new_room=new_room, started=started,
+            share_context=share_context,
         ) as (meta, store, commit):
             commit(None)
             return meta, store
@@ -695,9 +760,13 @@ class RoomManager:
         conversation_id: Optional[str],
         new_room: bool,
         started: bool = True,
+        share_context: Optional[bool] = None,
+        bind_thread_on_commit: bool = True,
     ) -> Iterator[Tuple[Dict[str, Any], EventStore, Callable[[Optional[str]], None]]]:
         """Keep selection and admission under the same registry lock until the CLI starts."""
         explicit_rid = validate_room_id(room_id)
+        if explicit_rid and new_room:
+            raise ValueError("Cannot pass both room_id and new_room=true.")
         clean_title = (room_title or "").strip()[:80]
         clean_agent = agent.strip().lower() if isinstance(agent, str) and agent.strip() else None
         conv = (conversation_id or "").strip()
@@ -717,16 +786,18 @@ class RoomManager:
 
             # Check ownership even when the caller explicitly selects or creates a room.
             if thread_id:
-                for rid, meta in rooms.items():
-                    for owner, bound_id in meta["threads"].items():
-                        if bound_id != thread_id or (clean_agent and owner != clean_agent):
-                            continue
-                        if not self._room_accessible_for_conv(meta, conv):
-                            raise ValueError("This thread_id belongs to another conversation.")
-                        if new_room or (chosen_id and chosen_id != rid):
-                            raise ValueError("This thread_id belongs to another room.")
-                        chosen_id = rid
-                        clean_agent = owner
+                for rid, rmeta in rooms.items():
+                    owner, _ = room_thread_info(rmeta, thread_id)
+                    if not owner:
+                        continue
+                    if not self._room_accessible_for_conv(rmeta, conv):
+                        raise ValueError("This thread_id belongs to another conversation.")
+                    if clean_agent and owner != clean_agent:
+                        raise ValueError(f"This thread_id belongs to agent `{owner}`, not `{clean_agent}`.")
+                    if new_room or (chosen_id and chosen_id != rid):
+                        raise ValueError("This thread_id belongs to another room.")
+                    chosen_id = rid
+                    clean_agent = owner
 
             if not chosen_id and not new_room and conv:
                 active = active_by_conv.get(conv)
@@ -739,10 +810,10 @@ class RoomManager:
                 ):
                     chosen_id = active
                 elif clean_title:
-                    for rid, meta in rooms.items():
-                        if meta.get("conversation_id") != conv or meta.get("title") != clean_title:
+                    for rid, rmeta in rooms.items():
+                        if rmeta.get("conversation_id") != conv or rmeta.get("title") != clean_title:
                             continue
-                        if ws_str and meta.get("workspace") and meta["workspace"] != ws_str:
+                        if ws_str and rmeta.get("workspace") and rmeta["workspace"] != ws_str:
                             continue
                         chosen_id = rid
                         break
@@ -758,9 +829,18 @@ class RoomManager:
                     "default_agent": None,
                     "thread_id": None,
                     "threads": {},
+                    "thread_history": {},
+                    "share_context": bool(share_context) if share_context is not None else False,
+                    "last_seen_uid": {},
                     "created_at": now,
                 }
             meta = rooms[chosen_id]
+            if not creating and share_context is not None and bool(share_context) != bool(meta.get("share_context", False)):
+                existing_flag = bool(meta.get("share_context", False))
+                raise ValueError(
+                    f"Room `{chosen_id}` already has share_context={existing_flag}; "
+                    f"pass new_room=true to create a room with a different sharing scope."
+                )
             if ws_str and meta.get("workspace") and meta["workspace"] != ws_str:
                 raise ValueError("This room belongs to another workspace.")
             meta["updated_at"] = now
@@ -774,10 +854,9 @@ class RoomManager:
 
             def commit(agent_id: Optional[str]) -> None:
                 owner = agent_id or clean_agent or meta.get("default_agent")
-                if thread_id:
+                if thread_id and bind_thread_on_commit:
                     owner = owner or "codex"
-                    meta["threads"][owner] = thread_id
-                    meta["thread_id"] = thread_id
+                    _select_thread(meta, owner, thread_id)
                 if not meta.get("default_agent"):
                     meta["default_agent"] = owner
                 self._save_registry_locked(reg)
@@ -791,6 +870,50 @@ class RoomManager:
                         self._stores.pop(chosen_id, None)
                 raise
 
+    @contextmanager
+    def commit_turn_success(
+        self,
+        room_id: str,
+        agent: str,
+        *,
+        thread_id: Optional[str] = None,
+        last_seen_uid: Optional[str] = None,
+        update_last_seen: bool = False,
+    ) -> Iterator[None]:
+        """Keep dispatch blocked until the new session cursor and its reply are both visible."""
+        rid = validate_room_id(room_id)
+        if not rid:
+            raise ValueError("Missing room_id for turn completion.")
+        agent_key = (agent or "codex").strip().lower() or "codex"
+        with cross_process_lock(self.lock_path):
+            reg = self._load_registry_locked()
+            previous = reg["rooms"].get(rid)
+            if previous is None:
+                raise ValueError(f"Unknown room_id: {rid}")
+            meta = dict(previous)
+            for field in ("threads", "thread_history", "last_seen_uid"):
+                meta[field] = previous[field].copy()
+            if thread_id:
+                _select_thread(meta, agent_key, thread_id)
+            if not meta.get("default_agent"):
+                meta["default_agent"] = agent_key
+            if update_last_seen:
+                seen_map = meta["last_seen_uid"]
+                if last_seen_uid:
+                    seen_map[agent_key] = last_seen_uid
+                else:
+                    seen_map.pop(agent_key, None)
+            meta["started"] = True
+            meta["updated_at"] = _now_iso()
+            reg["rooms"][rid] = meta
+            self._save_registry_locked(reg)
+            try:
+                yield
+            except Exception:
+                reg["rooms"][rid] = previous
+                self._save_registry_locked(reg)
+                raise
+
     def bind_thread(self, room_id: str, thread_id: str, agent: str = "codex") -> None:
         rid = validate_room_id(room_id)
         if not rid or not thread_id:
@@ -800,12 +923,7 @@ class RoomManager:
             reg = self._load_registry_locked()
             meta = reg["rooms"].get(rid)
             if isinstance(meta, dict):
-                threads = meta.get("threads")
-                if not isinstance(threads, dict):
-                    threads = {}
-                    meta["threads"] = threads
-                threads[agent_key] = thread_id
-                meta["thread_id"] = thread_id
+                _select_thread(meta, agent_key, thread_id)
                 if not meta.get("default_agent"):
                     meta["default_agent"] = agent_key
                 meta["started"] = True
