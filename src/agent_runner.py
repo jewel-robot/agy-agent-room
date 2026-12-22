@@ -704,6 +704,7 @@ class TurnManager:
                 message, mode=mode, thread_id=thread_id, shared_context=shared_context,
             )
             child_env = adapter.build_env(binary_path, mode=mode)
+            child_env["PWD"] = ws_str
             parser = adapter.create_parser(workspace)
             diag_file = tempfile.TemporaryFile()
             with tempfile.TemporaryFile() as prompt_file:
@@ -1333,7 +1334,14 @@ class TurnManager:
                 record.status = "completed"
             else:
                 record.status = "failed"
-                record.error = turn_failed or last_error or stderr_tail or "No completed agent response."
+                if turn_failed or last_error or stderr_tail:
+                    record.error = turn_failed or last_error or stderr_tail
+                elif returncode != 0:
+                    record.error = f"Process exited with code {returncode} without a completed response."
+                elif candidate_uid:
+                    record.error = "Received reply text without a completion event from CLI."
+                else:
+                    record.error = "No completed agent response."
                 store.add(
                     record.turn_id,
                     "插件",

@@ -233,6 +233,18 @@ def _build_meta_and_title(tool_name: str, args: Dict[str, Any], cwd_raw: str, er
     return meta, title
 
 
+def build_turn_label(full_conv_id: str, last_input: str) -> str:
+    """Build a stable per-user-turn label shared by PostToolUse and Stop hooks."""
+    conv_short = (full_conv_id or "").strip()[:8]
+    clean_input = (last_input or "").strip()
+    if conv_short and clean_input:
+        turn_hash = hashlib.sha1(clean_input.encode("utf-8", "replace")).hexdigest()[:6]
+        return f"对话 {conv_short}#{turn_hash}"
+    if conv_short:
+        return f"对话 {conv_short}"
+    return "桌面对话"
+
+
 def main() -> None:
     try:
         if os.environ.get("AGENT_ROOM_HOOK_DISABLED") == "1":
@@ -262,15 +274,7 @@ def main() -> None:
             # Skip conversations that have not opened a Agent Room (prevents cross-session noise!)
             return
 
-        conv_short = full_conv_id[:8]
-        last_input = str(payload.get("lastUserInput") or "").strip()
-        if conv_short and last_input:
-            turn_hash = hashlib.sha1(last_input.encode("utf-8", "replace")).hexdigest()[:6]
-            turn_label = f"对话 {conv_short}#{turn_hash}"
-        elif conv_short:
-            turn_label = f"对话 {conv_short}"
-        else:
-            turn_label = "桌面对话"
+        turn_label = build_turn_label(full_conv_id, str(payload.get("lastUserInput") or ""))
         cwd_raw = str(payload.get("cwd") or "")
 
         meta, title = _build_meta_and_title(tool_name, args, cwd_raw, err_text)

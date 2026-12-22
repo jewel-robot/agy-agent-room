@@ -41,8 +41,20 @@ function getConversationId(data) {
   return fromQuery || fromConfig || '';
 }
 
+const PRELOAD_TAG_RE = /<script\b[^>]*\bsrc=["']\/preload\.js["'][^>]*>\s*<\/script>/i;
+const PRELOAD_TAG = '<script src="/preload.js"></script>';
+
+function injectSidecarPreload(html) {
+  if (PRELOAD_TAG_RE.test(html)) return html;
+  if (/<\/head>/i.test(html)) {
+    return html.replace(/<\/head>/i, (closing) => `${PRELOAD_TAG}\n${closing}`);
+  }
+  return `${PRELOAD_TAG}\n${html}`;
+}
+
 app.page('/', () => {
-  return new Response(readFileSync(PANEL_HTML_PATH, 'utf-8'), {
+  const html = injectSidecarPreload(readFileSync(PANEL_HTML_PATH, 'utf-8'));
+  return new Response(html, {
     contentType: 'text/html; charset=utf-8',
     headers: NO_STORE,
   });

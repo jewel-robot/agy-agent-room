@@ -304,6 +304,20 @@ html, body {
   padding-top: 14px;
   border-top: 1px solid var(--border-subtle);
 }
+.agent-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.stream > .agent-turn:not(:first-child) {
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+.agent-turn > .work-group.has-head,
+.agent-turn > .chat-msg.has-head {
+  padding-top: 0;
+  border-top: none;
+}
 .chat-msg.cont {
   gap: 0;
 }
@@ -765,16 +779,21 @@ function formatRoomScopeLabel(shareContext) {
   return shareContext ? '共享公开消息' : '独立会话';
 }
 
+function resolveTargetActorName(meta) {
+  if (!meta || typeof meta !== 'object') return '';
+  const display = typeof meta.target_agent_display_name === 'string' ? meta.target_agent_display_name.trim() : '';
+  if (display) return display;
+  const targetId = typeof meta.target_agent === 'string' ? meta.target_agent.trim().toLowerCase() : '';
+  if (!targetId) return '';
+  const names = { codex: 'Codex', claude: 'Claude', opencode: 'OpenCode', pi: 'Pi' };
+  return names[targetId] || targetId;
+}
+
 function formatHandoffTarget(rec, roomShareContext) {
   const meta = rec && rec.meta && typeof rec.meta === 'object' ? rec.meta : null;
   if (!meta) return '';
-  const display = typeof meta.target_agent_display_name === 'string' ? meta.target_agent_display_name.trim() : '';
-  if (display) return '→ ' + display;
-  const targetId = typeof meta.target_agent === 'string' ? meta.target_agent.trim().toLowerCase() : '';
-  if (targetId) {
-    const names = { codex: 'Codex', claude: 'Claude', opencode: 'OpenCode', pi: 'Pi' };
-    return '→ ' + (names[targetId] || targetId);
-  }
+  const targetName = resolveTargetActorName(meta);
+  if (targetName) return '→ ' + targetName;
   if (meta.milestone && meta.shared && roomShareContext) {
     return '→ 全体成员';
   }
@@ -1342,6 +1361,7 @@ function parseMarkdownBlocks(text) {
     pollPendingImmediate: false,
     lastBlock: null,
     activeWorkByKey: new Map(),
+    agentSlots: new Map(),
     nodeByEventId: new Map(),
     workGroups: [],
   };
@@ -1738,7 +1758,9 @@ function parseMarkdownBlocks(text) {
       const contentText = nextRec.detail || nextRec.title || '';
       renderMarkdown(body, contentText);
 
-      const shouldOfferCollapse = isAntigravity && (contentText.length > 1000 || contentText.split('\n').length > 16);
+      const isAutoReply = Boolean(nextRec.meta && nextRec.meta.auto_captured);
+      const shouldOfferCollapse =
+        isAntigravity && !isAutoReply && (contentText.length > 1000 || contentText.split('\n').length > 16);
       expandBtn.hidden = !shouldOfferCollapse;
       if (shouldOfferCollapse && !expanded) {
         body.classList.add('collapsed');
@@ -1768,6 +1790,33 @@ function parseMarkdownBlocks(text) {
     byId('emptyRoom').hidden = hasVisible;
   }
 
+  function getOrCreateAgentSlot(actor, turn, reserved) {
+    const key = actor + '\0' + turn;
+    let slot = state.agentSlots.get(key);
+    if (!slot) {
+      const box = el('section', null, 'agent-turn');
+      if (reserved) box.hidden = true;
+      byId('stream').appendChild(box);
+      slot = {
+        key,
+        actor,
+        turn,
+        el: box,
+        hasHeader: false,
+        activeWorkGroup: null,
+      };
+      state.agentSlots.set(key, slot);
+    }
+    return slot;
+  }
+
+  function syncLastBlockIfTail(node, blockInfo) {
+    const ch = byId('stream').children;
+    if (ch.length > 0 && ch[ch.length - 1] === node) {
+      state.lastBlock = blockInfo;
+    }
+  }
+
   function ingestEvent(rec) {
     state.records.set(rec.id, rec);
     if (rec.meta && rec.meta.thread_id) state.latestThreadId = rec.meta.thread_id;
@@ -1781,6 +1830,7 @@ function parseMarkdownBlocks(text) {
     }
 
     const stream = byId('stream');
+    const isExternalAgent = rec.actor !== 'Antigravity' && rec.actor !== '插件';
 
     if (rec.kind === '状态') {
       const title = rec.title || '';
@@ -1799,21 +1849,52 @@ function parseMarkdownBlocks(text) {
           }
         }
         state.activeWorkByKey.delete(targetActor + '\0' + rec.turn);
+        const doneSlot = state.agentSlots.get(targetActor + '\0' + rec.turn);
+        if (doneSlot) doneSlot.activeWorkGroup = null;
         return;
       }
       if (rec.status === 'running' || title.includes('已连接')) {
         return;
       }
+      const targetActor = (rec.meta && rec.meta.agent_display_name) || '';
+      const targetSlot = targetActor ? state.agentSlots.get(targetActor + '\0' + rec.turn) : null;
+      if (rec.status === 'failed' || rec.status === 'cancelled') {
+        if (targetActor) state.activeWorkByKey.delete(targetActor + '\0' + rec.turn);
+        if (targetSlot) targetSlot.activeWorkGroup = null;
+      }
       const noticeEntry = createSystemNotice(rec);
-      stream.appendChild(noticeEntry.el);
+      if (targetSlot) {
+        targetSlot.el.appendChild(noticeEntry.el);
+        targetSlot.el.hidden = false;
+        syncLastBlockIfTail(targetSlot.el, { type: 'notice', turn: rec.turn, actor: rec.actor });
+      } else {
+        stream.appendChild(noticeEntry.el);
+        state.lastBlock = { type: 'notice', turn: rec.turn, actor: rec.actor };
+      }
       state.nodeByEventId.set(rec.id, noticeEntry);
-      state.lastBlock = { type: 'notice', turn: rec.turn, actor: rec.actor };
       return;
     }
 
     if (rec.kind === '工具') {
-      const key = rec.actor + '\0' + rec.turn;
       const recMs = Date.parse(rec.time || '') || 0;
+      if (isExternalAgent) {
+        const slot = getOrCreateAgentSlot(rec.actor, rec.turn, false);
+        let group = slot.activeWorkGroup;
+        if (!group) {
+          group = createWorkGroup(rec.turn, rec.actor, !slot.hasHeader, rec.time, rec.meta);
+          slot.el.appendChild(group.el);
+          slot.hasHeader = true;
+          slot.activeWorkGroup = group;
+          slot.el.hidden = false;
+          syncLastBlockIfTail(slot.el, { type: 'slot', turn: rec.turn, actor: rec.actor });
+        }
+        if (recMs > group.lastStepMs) group.lastStepMs = recMs;
+        const stepEntry = group.addStep(rec);
+        state.nodeByEventId.set(rec.id, stepEntry);
+        return;
+      }
+
+      const key = rec.actor + '\0' + rec.turn;
       let group =
         state.activeWorkByKey.get(key) ||
         (state.lastBlock &&
@@ -1822,10 +1903,11 @@ function parseMarkdownBlocks(text) {
         state.lastBlock.turn === rec.turn
           ? state.lastBlock
           : null);
-      // Split Antigravity tool groups automatically if >2 minutes idle passed between turns (e.g. legacy logs)
+      // Split legacy Antigravity tool groups (without per-turn #hash) if >2 minutes idle passed between turns
       if (
         group &&
         rec.actor === 'Antigravity' &&
+        !String(rec.turn || '').includes('#') &&
         group.lastStepMs &&
         recMs &&
         recMs - group.lastStepMs > 120 * 1000
@@ -1833,32 +1915,51 @@ function parseMarkdownBlocks(text) {
         group = null;
       }
       if (!group) {
-        const needHeader = !state.lastBlock || state.lastBlock.actor !== rec.actor;
+        const needHeader =
+          !state.lastBlock || state.lastBlock.actor !== rec.actor || state.lastBlock.turn !== rec.turn;
         group = createWorkGroup(rec.turn, rec.actor, needHeader, rec.time, rec.meta);
         stream.appendChild(group.el);
         state.activeWorkByKey.set(key, group);
+        // Only update lastBlock when a block is actually appended at the bottom of the stream.
+        state.lastBlock = group;
       }
       if (recMs > group.lastStepMs) group.lastStepMs = recMs;
-      state.lastBlock = group;
       const stepEntry = group.addStep(rec);
       state.nodeByEventId.set(rec.id, stepEntry);
       return;
     }
 
-    // Message ends any open work group for this actor/turn so subsequent tools start fresh below the message
+    if (isExternalAgent) {
+      const slot = getOrCreateAgentSlot(rec.actor, rec.turn, false);
+      slot.activeWorkGroup = null;
+      const msgEntry = createChatMessage(rec, !slot.hasHeader);
+      slot.el.appendChild(msgEntry.el);
+      slot.hasHeader = true;
+      slot.el.hidden = false;
+      state.nodeByEventId.set(rec.id, msgEntry);
+      syncLastBlockIfTail(slot.el, { type: 'slot', turn: rec.turn, actor: rec.actor });
+      return;
+    }
+
+    // Message ends any open Antigravity work group so subsequent tools appear below it
     const isContinuation = Boolean(
       state.lastBlock && state.lastBlock.actor === rec.actor && state.lastBlock.turn === rec.turn
     );
     state.activeWorkByKey.delete(rec.actor + '\0' + rec.turn);
-    if (rec.actor === 'Antigravity') {
-      for (const k of [...state.activeWorkByKey.keys()]) {
-        if (k.startsWith('Antigravity\0')) state.activeWorkByKey.delete(k);
-      }
+    for (const k of [...state.activeWorkByKey.keys()]) {
+      if (k.startsWith('Antigravity\0')) state.activeWorkByKey.delete(k);
     }
     const msgEntry = createChatMessage(rec, !isContinuation);
     stream.appendChild(msgEntry.el);
     state.nodeByEventId.set(rec.id, msgEntry);
     state.lastBlock = { type: 'msg', turn: rec.turn, actor: rec.actor };
+
+    if (rec.actor === 'Antigravity') {
+      const targetActor = resolveTargetActorName(rec.meta);
+      if (targetActor) {
+        getOrCreateAgentSlot(targetActor, rec.turn, true);
+      }
+    }
   }
 
   function sidecarFetch(path, opts) {
@@ -1875,6 +1976,7 @@ function parseMarkdownBlocks(text) {
     state.nodeByEventId.clear();
     state.workGroups = [];
     state.activeWorkByKey.clear();
+    state.agentSlots.clear();
     state.lastBlock = null;
     state.activeTurn = null;
     state.activeTurns = [];
@@ -2082,6 +2184,7 @@ function parseMarkdownBlocks(text) {
       state.nodeByEventId.clear();
       state.workGroups = [];
       state.activeWorkByKey.clear();
+      state.agentSlots.clear();
       state.lastBlock = null;
       byId('stream').replaceChildren();
     }

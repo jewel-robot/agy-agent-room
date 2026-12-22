@@ -182,9 +182,11 @@ class PluginBundleTests(unittest.TestCase):
         self.assertIn("PreInvocation", hooks_cfg["agent-room-activity"])
         self.assertIn("PreToolUse", hooks_cfg["agent-room-activity"])
         self.assertIn("PostToolUse", hooks_cfg["agent-room-activity"])
+        self.assertIn("Stop", hooks_cfg["agent-room-activity"])
         self.assertTrue((ROOT / "scripts" / "hook_context.py").is_file())
         self.assertTrue((ROOT / "scripts" / "hook_pretool.py").is_file())
         self.assertTrue((ROOT / "scripts" / "hook_report.py").is_file())
+        self.assertTrue((ROOT / "scripts" / "hook_stop.py").is_file())
         self.assertTrue((ROOT / "scripts" / "panel_api.py").is_file())
 
         sidecar_cfg = json.loads((ROOT / "sidecars" / "agent_panel" / "sidecar.json").read_text(encoding="utf-8"))
@@ -2012,6 +2014,131 @@ class HookReportTests(unittest.TestCase):
             self.assertEqual(events[0]["meta"]["summary"], "Ran tests")
             self.assertEqual(events[0]["meta"]["room_id"], room_meta["room_id"])
 
+    def test_stop_hook_captures_redacted_reply_and_dedups(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            repo_dir = Path(tmp) / "repo"
+            logs_dir = Path(tmp) / "logs"
+            repo_dir.mkdir()
+            logs_dir.mkdir()
+            env = dict(os.environ)
+            env["PLUGIN_DATA"] = str(data_dir)
+            report_script = str(ROOT / "scripts" / "hook_report.py")
+            stop_script = str(ROOT / "scripts" / "hook_stop.py")
+            conv_id = "12345678-aaaa-bbbb-cccc-1234567890ab"
+            user_input = "Review H1-H3 and summarize"
+
+            compact_path = logs_dir / "transcript.jsonl"
+            full_path = logs_dir / "transcript_full.jsonl"
+            compact_rows = [
+                {"step_index": 1, "type": "USER_INPUT", "content": "old turn"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "old reply"},
+                {"step_index": 3, "type": "USER_INPUT", "content": user_input},
+                {
+                    "step_index": 4,
+                    "type": "PLANNER_RESPONSE",
+                    "thinking": "private chain of thought should never appear",
+                    "tool_calls": [{"name": "read_file"}],
+                },
+                {
+                    "step_index": 5,
+                    "type": "PLANNER_RESPONSE",
+                    "thinking": "more secret thinking",
+                    "content": "Truncated summary...",
+                    "truncated_fields": ["content"],
+                    "created_at": "2026-12-22T09:00:00Z",
+                },
+            ]
+            full_rows = list(compact_rows[:-1]) + [
+                {
+                    "step_index": 5,
+                    "type": "PLANNER_RESPONSE",
+                    "thinking": "more secret thinking",
+                    "content": "最终结论：H1 仅加固，H3 需修 Project()；附凭据 sk-verysecretkey1234567890 与 Bearer topsecret999。",
+                    "created_at": "2026-12-22T09:00:00Z",
+                }
+            ]
+            compact_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in compact_rows) + "\n", encoding="utf-8")
+            full_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in full_rows) + "\n", encoding="utf-8")
+
+            rm = RoomManager(data_dir=data_dir)
+            # 1. Unstarted room MUST NOT capture Stop replies
+            unstarted_meta, unstarted_store = rm.resolve_or_create_room(
+                workspace=repo_dir, conversation_id=conv_id, started=False,
+            )
+            p0 = subprocess.run(
+                [sys.executable, stop_script],
+                input=json.dumps({
+                    "conversationId": conv_id,
+                    "transcriptPath": str(compact_path),
+                    "lastUserInput": user_input,
+                    "terminationReason": "NO_TOOL_CALL",
+                }),
+                text=True, capture_output=True, env=env, check=True,
+            )
+            self.assertEqual(json.loads(p0.stdout), {})
+            self.assertEqual(unstarted_store.snapshot(after_rev=0)["events"], [])
+
+            # 2. Start room; ERROR / USER_CANCELED stops are ignored
+            room_meta, store = rm.resolve_or_create_room(
+                workspace=repo_dir, room_id=unstarted_meta["room_id"], conversation_id=conv_id, started=True,
+            )
+            for skip_reason in ("ERROR", "USER_CANCELED"):
+                p_skip = subprocess.run(
+                    [sys.executable, stop_script],
+                    input=json.dumps({
+                        "conversationId": conv_id,
+                        "transcriptPath": str(compact_path),
+                        "lastUserInput": user_input,
+                        "terminationReason": skip_reason,
+                    }),
+                    text=True, capture_output=True, env=env, check=True,
+                )
+                self.assertEqual(json.loads(p_skip.stdout), {})
+            self.assertEqual(store.snapshot(after_rev=0)["events"], [])
+
+            # 3. PostToolUse + Stop share the exact same turn label; Stop recovers full content, redacts secrets, stays non-shared, and deduplicates!
+            subprocess.run(
+                [sys.executable, report_script],
+                input=json.dumps({
+                    "conversationId": conv_id,
+                    "cwd": str(repo_dir),
+                    "lastUserInput": user_input,
+                    "toolCall": {"name": "read_file", "args": {"Path": str(repo_dir / "main.cpp")}},
+                }),
+                text=True, capture_output=True, env=env, check=True,
+            )
+            stop_payload = json.dumps({
+                "conversationId": conv_id,
+                "transcriptPath": str(compact_path),
+                "lastUserInput": user_input,
+                "terminationReason": "NO_TOOL_CALL",
+            })
+            for _ in range(2):
+                p_ok = subprocess.run(
+                    [sys.executable, stop_script],
+                    input=stop_payload,
+                    text=True, capture_output=True, env=env, check=True,
+                )
+                self.assertEqual(json.loads(p_ok.stdout), {})
+
+            events = store.snapshot(after_rev=0)["events"]
+            self.assertEqual(len(events), 2)
+            tool_ev, msg_ev = events[0], events[1]
+            self.assertEqual(tool_ev["kind"], "工具")
+            self.assertEqual(msg_ev["kind"], "消息")
+            self.assertEqual(msg_ev["actor"], "Antigravity")
+            self.assertEqual(msg_ev["turn"], tool_ev["turn"])
+            self.assertIn("最终结论：H1 仅加固，H3 需修 Project()", msg_ev["detail"])
+            self.assertNotIn("Truncated summary", msg_ev["detail"])
+            self.assertNotIn("private chain of thought", msg_ev["detail"])
+            self.assertNotIn("sk-verysecretkey1234567890", msg_ev["detail"])
+            self.assertNotIn("topsecret999", msg_ev["detail"])
+            self.assertIn("[REDACTED]", msg_ev["detail"])
+            self.assertTrue(msg_ev["meta"]["auto_captured"])
+            self.assertFalse(bool(msg_ev["meta"].get("shared")))
+            self.assertEqual(store.public_messages(), [])
+
 
 class FrontendPanelTests(unittest.TestCase):
     def test_panel_html_safety_and_js_state_machine(self) -> None:
@@ -2192,6 +2319,152 @@ console.log('JS_PANEL_TESTS_OK');
         )
         proc = subprocess.run([node_bin, "-e", harness], text=True, capture_output=True, check=True)
         self.assertIn("JS_PANEL_TESTS_OK", proc.stdout)
+
+    def test_panel_interleaved_turns_preserve_headers_and_chronology(self) -> None:
+        html = (ROOT / "ui" / "panel.html").read_text(encoding="utf-8")
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not available for JS DOM test")
+
+        m = re.search(r"<script>(.*)</script>", html, re.DOTALL)
+        self.assertIsNotNone(m)
+        script_src = m.group(1)
+
+        dom_harness = (
+            r"""
+const assert = require('assert');
+const nodes = new Map();
+class FakeEl {
+  constructor(tag) {
+    this.tagName = tag;
+    this.children = [];
+    this.dataset = {};
+    this.style = {};
+    this.className = '';
+    this.hidden = false;
+    this.textContent = '';
+    this.attributes = {};
+    this.classList = {
+      toggle: () => {},
+      add: () => {},
+      remove: () => {},
+    };
+  }
+  append(...xs) { this.children.push(...xs); }
+  appendChild(x) { this.children.push(x); return x; }
+  replaceChildren(...xs) { this.children = [...xs]; }
+  setAttribute(k, v) { this.attributes[k] = v; }
+  remove() {}
+  querySelector() { return null; }
+  contains() { return false; }
+}
+const getEl = id => { if (!nodes.has(id)) nodes.set(id, new FakeEl('div')); return nodes.get(id); };
+const evs = [
+  { id: 1, turn: 't-claude', actor: 'Antigravity', kind: '消息', title: '交给 Claude', detail: 'review', status: 'running', time: '2026-12-22T07:55:20Z', meta: { target_agent: 'claude', target_agent_display_name: 'Claude' } },
+  { id: 2, turn: 't-claude', actor: 'Claude', kind: '工具', title: '完成 · command_execution · ls', detail: '{}', status: 'completed', time: '2026-12-22T07:55:29Z', meta: { agent: 'claude', agent_display_name: 'Claude', tool_kind: 'command_execution' } },
+  { id: 3, turn: 't-oc', actor: 'Antigravity', kind: '消息', title: '交给 OpenCode', detail: 'review', status: 'running', time: '2026-12-22T07:56:50Z', meta: { target_agent: 'opencode', target_agent_display_name: 'OpenCode' } },
+  { id: 4, turn: 't-oc', actor: 'OpenCode', kind: '工具', title: '完成 · command_execution · rg', detail: '{}', status: 'completed', time: '2026-12-22T07:56:58Z', meta: { agent: 'opencode', agent_display_name: 'OpenCode', tool_kind: 'command_execution' } },
+  { id: 5, turn: 't-oc', actor: 'OpenCode', kind: '消息', title: '回复', detail: 'oc reply', status: 'completed', time: '2026-12-22T07:58:28Z', meta: { agent: 'opencode', agent_display_name: 'OpenCode' } },
+  { id: 6, turn: 't-oc', actor: '插件', kind: '状态', title: '本轮失败', detail: 'err', status: 'failed', time: '2026-12-22T07:58:28Z', meta: { agent: 'opencode', agent_display_name: 'OpenCode' } },
+  // Antigravity verification reads separated by >2m in the same #hash turn stay in one group
+  { id: 7, turn: '对话 75795d98#abc123', actor: 'Antigravity', kind: '工具', title: '自动捕获 · 完成 · read_file · a.cpp', detail: '{}', status: 'completed', time: '2026-12-22T07:58:28Z', meta: { tool_kind: 'file_read' } },
+  { id: 8, turn: 't-claude', actor: 'Claude', kind: '工具', title: '完成 · command_execution · nl', detail: '{}', status: 'completed', time: '2026-12-22T08:00:43Z', meta: { agent: 'claude', agent_display_name: 'Claude', tool_kind: 'command_execution' } },
+  // Claude final reply arrives late -> MUST stay inside Claude's isolated turn slot right below Claude's tools!
+  { id: 9, turn: 't-claude', actor: 'Claude', kind: '消息', title: '回复', detail: 'claude final reply', status: 'completed', time: '2026-12-22T08:01:11Z', meta: { agent: 'claude', agent_display_name: 'Claude', shared: true } },
+  { id: 10, turn: '对话 75795d98#abc123', actor: 'Antigravity', kind: '工具', title: '自动捕获 · 完成 · read_file · b.cpp', detail: '{}', status: 'completed', time: '2026-12-22T08:01:12Z', meta: { tool_kind: 'file_read' } },
+  // Antigravity Stop reply closes the Antigravity work group seamlessly without duplicate header
+  { id: 11, turn: '对话 75795d98#abc123', actor: 'Antigravity', kind: '消息', title: '回复', detail: 'A'.repeat(1200), status: 'completed', time: '2026-12-22T08:01:30Z', meta: { auto_captured: true } },
+  // Zero-tool parallel dispatches: Codex dispatched before Pi, Pi replies first, Codex still lands under Codex dispatch!
+  { id: 12, turn: 't-codex-0', actor: 'Antigravity', kind: '消息', title: '交给 Codex', detail: 'quick check', status: 'running', time: '2026-12-22T08:02:00Z', meta: { target_agent: 'codex', target_agent_display_name: 'Codex' } },
+  { id: 13, turn: 't-pi-0', actor: 'Antigravity', kind: '消息', title: '交给 Pi', detail: 'quick check', status: 'running', time: '2026-12-22T08:02:01Z', meta: { target_agent: 'pi', target_agent_display_name: 'Pi' } },
+  { id: 14, turn: 't-pi-0', actor: 'Pi', kind: '消息', title: '回复', detail: 'pi direct reply', status: 'completed', time: '2026-12-22T08:02:03Z', meta: { agent: 'pi', agent_display_name: 'Pi' } },
+  { id: 15, turn: 't-codex-0', actor: 'Codex', kind: '消息', title: '回复', detail: 'codex direct reply', status: 'completed', time: '2026-12-22T08:02:05Z', meta: { agent: 'codex', agent_display_name: 'Codex' } },
+];
+let polls = 0;
+globalThis.window = {
+  location: { search: '', hash: '', pathname: '/' },
+  scrollY: 0, innerHeight: 800,
+  scrollTo() {},
+  sidecar: {
+    conversationId: 'conv-1',
+    getWorkspaceUris: async () => [],
+    onWorkspaceChange() {},
+    fetch: async () => {
+      polls += 1;
+      if (polls === 1) {
+        return { ok: true, status: 200, json: async () => ({ room_id: 'rm-1', epoch: 1, rev: 15, has_more: false, reset: true, events: evs, rooms: [{ room_id: 'rm-1', title: 'R', running: false }] }) };
+      }
+      // Second poll triggers epoch reset to verify agentSlots are cleared cleanly!
+      if (polls === 2) {
+        return { ok: true, status: 200, json: async () => ({ room_id: 'rm-1', epoch: 2, rev: 15, has_more: false, reset: true, events: evs, rooms: [{ room_id: 'rm-1', title: 'R', running: false }] }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ room_id: 'rm-1', epoch: 2, rev: 15, has_more: false, reset: false, events: [], rooms: [{ room_id: 'rm-1', title: 'R', running: false }] }) };
+    },
+  },
+};
+globalThis.location = globalThis.window.location;
+globalThis.document = {
+  hidden: false,
+  documentElement: Object.assign(new FakeEl('html'), { scrollHeight: 800 }),
+  getElementById: getEl,
+  createElement: t => new FakeEl(t),
+  createElementNS: (_, t) => new FakeEl(t),
+  createTextNode: t => ({ text: t }),
+  addEventListener() {},
+};
+globalThis.getComputedStyle = () => ({ color: 'rgb(255, 255, 255)' });
+globalThis.setTimeout = (fn) => { if (polls < 2) fn(); return 1; };
+globalThis.clearTimeout = () => {};
+"""
+            + script_src
+            + r"""
+setImmediate(() => {
+  assert.strictEqual(polls, 2, 'should have executed initial load + epoch reset');
+  const children = getEl('stream').children;
+  // Expected top-level stream children:
+  // 0: Antigravity -> Claude dispatch
+  // 1: section.agent-turn (Claude: work-group has-head + chat-msg ext cont!)
+  // 2: Antigravity -> OpenCode dispatch
+  // 3: section.agent-turn (OpenCode: work-group has-head + chat-msg ext cont + sys-notice failed!)
+  // 4: Antigravity work-group has-head (id 7 + id 10 merged into one group!)
+  // 5: Antigravity Stop reply (chat-msg ag cont, auto_captured -> expand button stays hidden!)
+  // 6: Antigravity -> Codex dispatch
+  // 7: section.agent-turn (Codex: chat-msg ext has-head -- stayed above Pi!)
+  // 8: Antigravity -> Pi dispatch
+  // 9: section.agent-turn (Pi: chat-msg ext has-head)
+  assert.strictEqual(children.length, 10, 'unexpected stream child count: ' + children.length);
+
+  assert.strictEqual(children[1].className, 'agent-turn');
+  assert.strictEqual(children[1].hidden, false);
+  assert.strictEqual(children[1].children.length, 2, 'Claude slot must contain [work-group, reply]');
+  assert.ok(children[1].children[0].className.includes('work-group has-head'));
+  assert.ok(children[1].children[1].className.includes('chat-msg ext cont'));
+
+  assert.strictEqual(children[3].className, 'agent-turn');
+  assert.strictEqual(children[3].children.length, 3, 'OpenCode slot must contain [work-group, reply, failed notice]');
+  assert.ok(children[3].children[0].className.includes('work-group has-head'));
+  assert.ok(children[3].children[1].className.includes('chat-msg ext cont'));
+  assert.ok(children[3].children[2].className.includes('sys-notice failed'));
+
+  assert.ok(children[4].className.includes('work-group has-head'));
+  assert.ok(children[5].className.includes('chat-msg ag cont'), 'Antigravity Stop reply must follow its tools seamlessly');
+  const agExpandBtn = children[5].children.find(c => c.className === 'expand-btn');
+  assert.ok(agExpandBtn && agExpandBtn.hidden === true, 'Auto-captured Antigravity reply should not be collapsed');
+
+  assert.strictEqual(children[7].className, 'agent-turn');
+  assert.strictEqual(children[7].children.length, 1);
+  assert.ok(children[7].children[0].className.includes('chat-msg ext has-head'));
+
+  assert.strictEqual(children[9].className, 'agent-turn');
+  assert.strictEqual(children[9].children.length, 1);
+  assert.ok(children[9].children[0].className.includes('chat-msg ext has-head'));
+
+  console.log('JS_INTERLEAVED_OK');
+});
+"""
+        )
+        proc = subprocess.run([node_bin, "-e", dom_harness], text=True, capture_output=True, check=True)
+        self.assertIn("JS_INTERLEAVED_OK", proc.stdout)
 
     def test_magpie_style_provider_icon_coverage_guard(self) -> None:
         """Every registered AgentMeta.icon_id and alias MUST have a valid SVG entry in ui/panel.html."""
@@ -2537,6 +2810,41 @@ class MultiProviderAdapterTests(unittest.TestCase):
                 self.assertEqual(record.status, "failed")
                 self.assertEqual(store.public_messages(), [])
                 self.assertIn("checking", [ev["detail"] for ev in store.snapshot()["events"]])
+
+    def test_runner_sets_child_pwd_and_reports_incomplete_diagnostics(self) -> None:
+        pwd_out = self.tmpdir / "child_pwd.txt"
+        old_pwd = os.environ.get("PWD")
+        os.environ["PWD"] = "/nonexistent/parent-pwd"
+        try:
+            script = (
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib\n"
+                f"pathlib.Path({str(pwd_out)!r}).write_text(os.environ.get('PWD', ''), encoding='utf-8')\n"
+                "print(json.dumps({'type': 'text', 'part': {'type': 'text', 'text': 'partial reply'}}))\n"
+            )
+            _write_exec_script(Path(self.agent_paths["opencode"]), script)
+            store = EventStore()
+            turns = TurnManager(store, default_workspace=self.workspace, agent_paths=self.agent_paths)
+            rec = turns.start_turn({"agent": "opencode", "message": "review"}, share_context=True)
+            self.assertTrue(rec.done_event.wait(5))
+            self.assertEqual(pwd_out.read_text(encoding="utf-8"), str(self.workspace.resolve()))
+            self.assertEqual(rec.status, "failed")
+            self.assertEqual(store.public_messages(), [])
+            self.assertIn("without a completion event", rec.error)
+
+            _write_exec_script(
+                Path(self.agent_paths["opencode"]),
+                "#!/usr/bin/env python3\nimport sys\nsys.exit(2)\n",
+            )
+            rec_rc = turns.start_turn({"agent": "opencode", "message": "review"}, share_context=True)
+            self.assertTrue(rec_rc.done_event.wait(5))
+            self.assertEqual(rec_rc.status, "failed")
+            self.assertIn("code 2", rec_rc.error)
+        finally:
+            if old_pwd is None:
+                os.environ.pop("PWD", None)
+            else:
+                os.environ["PWD"] = old_pwd
 
     def test_claude_adapter_review_work_resume_error_and_env_scrub(self) -> None:
         args_file = self.tmpdir / "claude_args.json"
@@ -3689,6 +3997,85 @@ console.log('SC_PANEL_API_OK');
             body = json.loads(resp.read().decode("utf-8"))
         self.assertTrue(body["share_context"])
         self.assertEqual(body["room_title"], "HttpShared")
+
+    def test_sidecar_page_injects_preload_without_modifying_panel_html(self) -> None:
+        raw_html = (ROOT / "ui" / "panel.html").read_text(encoding="utf-8")
+        self.assertNotIn("/preload.js", raw_html)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is required to test sidecars/agent_panel/main.mjs")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_sdk = tmp_path / "fake_sdk.mjs"
+            fake_sdk.write_text(
+                """
+export class Response {
+  constructor(body, opts = {}) {
+    this.body = body;
+    this.contentType = opts.contentType;
+    this.headers = opts.headers;
+  }
+}
+export class SidecarApp {
+  constructor() {
+    this.config = {};
+    this.pages = new Map();
+    this.apis = new Map();
+    globalThis.__capturedApp = this;
+  }
+  page(path, fn) { this.pages.set(path, fn); }
+  api(path, fn, method) { this.apis.set(path, { fn, method }); }
+  run() {}
+}
+""",
+                encoding="utf-8",
+            )
+            hook = tmp_path / "hook.mjs"
+            hook.write_text(
+                f"""
+export async function resolve(specifier, context, nextResolve) {{
+  if (specifier === 'sidecar_sdk') {{
+    return {{ url: {json.dumps(fake_sdk.as_uri())}, shortCircuit: true }};
+  }}
+  return nextResolve(specifier, context);
+}}
+""",
+                encoding="utf-8",
+            )
+            register = tmp_path / "register.mjs"
+            register.write_text(
+                f"""
+import {{ register }} from 'node:module';
+register({json.dumps(hook.as_uri())}, import.meta.url);
+""",
+                encoding="utf-8",
+            )
+            main_mjs = (ROOT / "sidecars" / "agent_panel" / "main.mjs").as_uri()
+            script = f"""
+import assert from 'node:assert';
+await import({json.dumps(main_mjs)});
+const res = globalThis.__capturedApp.pages.get('/')();
+assert.strictEqual(res.contentType, 'text/html; charset=utf-8');
+assert.strictEqual(res.headers['Cache-Control'], 'no-store');
+const tag = '<script src="/preload.js"></script>';
+const matches = res.body.split(tag).length - 1;
+assert.strictEqual(matches, 1);
+assert.ok(res.body.indexOf(tag) > res.body.indexOf('<head>'));
+assert.ok(res.body.indexOf(tag) < res.body.indexOf('</head>'));
+console.log('SIDECAR_PRELOAD_OK');
+"""
+            env = dict(os.environ)
+            env["AGENT_ROOM_DATA_DIR"] = str(self.data_dir)
+            proc = subprocess.run(
+                [node_bin, f"--import={register.as_uri()}", "--input-type=module", "-e", script],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=True,
+            )
+            self.assertIn("SIDECAR_PRELOAD_OK", proc.stdout)
 
 
 if __name__ == "__main__":
